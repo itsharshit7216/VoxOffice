@@ -53,11 +53,9 @@ voxboard/
 └── supabase/                     # Schema notes
 ```
 
-## Quick Start
+## Quick Start (All-in-One Production Mode)
 
 ```bash
-npm --prefix server install
-npm --prefix client install
 npm run build
 npm start
 ```
@@ -70,3 +68,11 @@ npm run dev
 ```
 
 Open `http://localhost:4000` (production) or `http://localhost:5173` (development).
+
+## All-in-One Cloud Deployment (Render / Railway / Docker)
+
+VoxOffice serves the React SPA (`client/dist`), REST API (`/api/*`), and real-time Yjs + Voice WebSockets (`/ws`) from a **single unified Node process** (`server/dist/index.js`). Because `/ws` relies on persistent WebSocket connections and room timers, deploy on a persistent Node/container host rather than serverless functions:
+
+- **Render (`render.yaml` included)**: Create a **Web Service** (or Blueprint) pointing to repo root (`VoxOffice`), **Build Command:** `npm run build`, **Start Command:** `npm start`, **Health Check:** `/api/health`.
+- **Railway / Fly.io / Docker (`Dockerfile` included)**: Deploy from the root [`Dockerfile`](Dockerfile) or with `npm run build` + `npm start`.
+- Set your environment variables (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `VOXBOARD_SECRET`, `REDIS_URL`, `REDIS_TLS=true`).

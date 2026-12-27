@@ -2,10 +2,15 @@
   "name": "voxboard",
   "version": "1.0.0",
   "private": true,
-  "description": "Enterprise Voice-First Real-Time Collaborative Meeting Workspace (Word, PPT, Host Controller)",
+  "description": "VoxOffice — Enterprise Voice-First Real-Time Collaborative Meeting Workspace (Word, PPT, Host Controller)",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
+    "install:all": "npm --prefix client install --include=dev && npm --prefix server install --include=dev",
     "dev": "concurrently -n API,WEB -c cyan,magenta \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
-    "build": "npm --prefix client run build && npm --prefix server run build",
+    "build": "npm --prefix client install --include=dev && npm --prefix client run build && npm --prefix server install --include=dev && npm --prefix server run build",
+    "build:fast": "npm --prefix client run build && npm --prefix server run build",
     "start": "npm --prefix server run start"
   },
   "devDependencies": {
