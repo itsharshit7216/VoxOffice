@@ -1,0 +1,604 @@
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import * as syncProtocol from 'y-protocols/sync';
+import * as Y from 'yjs';
+import { getSupabaseAccessToken, supabase } from './supabase';
+import type {
+  CaptionEntry,
+  ChatMessage,
+  LaserCursor,
+  MeetingReaction,
+  PresenterState,
+  Role,
+  RoomPolicies,
+  RoomSnapshot,
+  SlideData,
+  SlideElement,
+  ToastNotice,
+} from '@/types';
+
+export const CH_DOC_SYNC = 0x00;
+export const CH_DOC_AWARENESS = 0x01;
+export const CH_SLIDES_SYNC = 0x02;
+export const CH_SLIDES_AWARENESS = 0x03;
+
+export interface RoomClientEvents {
+  onSnapshot?: (snapshot: RoomSnapshot, selfId: string) => void;
+  onVoiceUpdate?: (payload: {
+    userId: string;
+    isMuted: boolean;
+    isSpeaking: boolean;
+    audioLevel: number;
+  }) => void;
+  onPeerJoined?: (userId: string) => void;
+  onPeerLeft?: (userId: string) => void;
+  onWebRtcSignal?: (fromUserId: string, signal: unknown) => void;
+  onLaserPointer?: (cursor: LaserCursor) => void;
+  onChatMessage?: (message: ChatMessage) => void;
+  onChatUpdated?: (messageId: string, isDecision: boolean) => void;
+  onForceFollowSync?: (presenter: PresenterState) => void;
+  onHostNotice?: (notice: ToastNotice) => void;
+  onReaction?: (reaction: MeetingReaction) => void;
+  onCaptionLine?: (caption: CaptionEntry) => void;
+  onScreenShareState?: (payload: {
+    userId: string;
+    userName: string;
+    active: boolean;
+  }) => void;
+  onKicked?: (reason: string) => void;
+  onMeetingEnded?: (endedAt: number) => void;
+  onConnectionStatus?: (status: 'connecting' | 'connected' | 'reconnecting' | 'closed') => void;
+}
+
+export class RoomRealtimeClient {
+  public readonly docYdoc = new Y.Doc();
+  public readonly slidesYdoc = new Y.Doc();
+  public readonly docAwareness = new awarenessProtocol.Awareness(this.docYdoc);
+  public readonly slidesAwareness = new awarenessProtocol.Awareness(this.slidesYdoc);
+  public readonly docProvider = { awareness: this.docAwareness };
+
+  private ws: WebSocket | null = null;
+  private token: string;
+  private events: RoomClientEvents;
+  private closedManually = false;
+  private reconnectTimer: number | null = null;
+  private authUnsubscribe: (() => void) | null = null;
+
+  constructor(token: string, events: RoomClientEvents) {
+    this.token = token;
+    this.events = events;
+
+    this.docYdoc.on('update', this.handleLocalDocUpdate);
+    this.slidesYdoc.on('update', this.handleLocalSlidesUpdate);
+    this.docAwareness.on('update', this.handleLocalDocAwareness);
+    this.slidesAwareness.on('update', this.handleLocalSlidesAwareness);
+
+    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+        this.sendJson({ type: 'REFRESH_SUPABASE_TOKEN', accessToken: session.access_token });
+      }
+    });
+    this.authUnsubscribe = () => authSub.subscription.unsubscribe();
+
+    this.connect();
+  }
+
+  public updateEvents(events: RoomClientEvents): void {
+    this.events = events;
+  }
+
+  public setLocalUserAwareness(user: { userId: string; name: string; color: string }): void {
+    this.docAwareness.setLocalStateField('user', user);
+    this.slidesAwareness.setLocalStateField('user', user);
+  }
+
+  public setSelectedSlideElementAwareness(slideId: string | null, elementId: string | null): void {
+    this.slidesAwareness.setLocalStateField('selection', { slideId, elementId });
+  }
+
+  private connect(): void {
+    if (this.closedManually) return;
+    this.events.onConnectionStatus?.('connecting');
+
+    void getSupabaseAccessToken().then((authToken) => {
+      if (this.closedManually) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(
+        this.token
+      )}&authToken=${encodeURIComponent(authToken || '')}`;
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      ws.onopen = () => {
+        this.events.onConnectionStatus?.('connected');
+        this.sendSyncStep1(CH_DOC_SYNC, this.docYdoc);
+        this.sendSyncStep1(CH_SLIDES_SYNC, this.slidesYdoc);
+
+        const docAw = awarenessProtocol.encodeAwarenessUpdate(this.docAwareness, [
+          this.docYdoc.clientID,
+        ]);
+        this.sendBinary(CH_DOC_AWARENESS, docAw, true);
+
+        const slAw = awarenessProtocol.encodeAwarenessUpdate(this.slidesAwareness, [
+          this.slidesYdoc.clientID,
+        ]);
+        this.sendBinary(CH_SLIDES_AWARENESS, slAw, true);
+      };
+
+      ws.onmessage = (evt) => {
+        if (evt.data instanceof ArrayBuffer) {
+          this.handleBinaryMessage(new Uint8Array(evt.data));
+          return;
+        }
+        if (typeof evt.data === 'string') {
+          try {
+            const msg = JSON.parse(evt.data) as Record<string, unknown>;
+            this.handleJsonMessage(msg);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.closedManually) {
+          this.events.onConnectionStatus?.('closed');
+          return;
+        }
+        this.events.onConnectionStatus?.('reconnecting');
+        this.reconnectTimer = window.setTimeout(() => {
+          this.connect();
+        }, 1500);
+      };
+    });
+  }
+
+  private sendSyncStep1(channel: number, doc: Y.Doc): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const enc = encoding.createEncoder();
+    encoding.writeUint8(enc, channel);
+    syncProtocol.writeSyncStep1(enc, doc);
+    this.ws.send(encoding.toUint8Array(enc));
+  }
+
+  private sendBinary(channel: number, payload: Uint8Array, wrapVarUint8Array = false): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const enc = encoding.createEncoder();
+    encoding.writeUint8(enc, channel);
+    if (wrapVarUint8Array) encoding.writeVarUint8Array(enc, payload);
+    else encoding.writeUint8Array(enc, payload);
+    this.ws.send(encoding.toUint8Array(enc));
+  }
+
+  private handleLocalDocUpdate = (update: Uint8Array, origin: unknown): void => {
+    if (origin === 'remote') return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const enc = encoding.createEncoder();
+    encoding.writeUint8(enc, CH_DOC_SYNC);
+    syncProtocol.writeUpdate(enc, update);
+    this.ws.send(encoding.toUint8Array(enc));
+  };
+
+  private handleLocalSlidesUpdate = (update: Uint8Array, origin: unknown): void => {
+    if (origin === 'remote') return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const enc = encoding.createEncoder();
+    encoding.writeUint8(enc, CH_SLIDES_SYNC);
+    syncProtocol.writeUpdate(enc, update);
+    this.ws.send(encoding.toUint8Array(enc));
+  };
+
+  private handleLocalDocAwareness = (
+    { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+    origin: unknown
+  ): void => {
+    if (origin === 'remote') return;
+    const changed = added.concat(updated, removed);
+    const update = awarenessProtocol.encodeAwarenessUpdate(this.docAwareness, changed);
+    this.sendBinary(CH_DOC_AWARENESS, update, true);
+  };
+
+  private handleLocalSlidesAwareness = (
+    { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+    origin: unknown
+  ): void => {
+    if (origin === 'remote') return;
+    const changed = added.concat(updated, removed);
+    const update = awarenessProtocol.encodeAwarenessUpdate(this.slidesAwareness, changed);
+    this.sendBinary(CH_SLIDES_AWARENESS, update, true);
+  };
+
+  private handleBinaryMessage(buf: Uint8Array): void {
+    if (buf.byteLength < 2) return;
+    const channel = buf[0];
+    const payload = buf.subarray(1);
+
+    if (channel === CH_DOC_SYNC) {
+      const decoder = decoding.createDecoder(payload);
+      const encoder = encoding.createEncoder();
+      encoding.writeUint8(encoder, CH_DOC_SYNC);
+      syncProtocol.readSyncMessage(decoder, encoder, this.docYdoc, 'remote');
+      if (encoding.length(encoder) > 1 && this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(encoding.toUint8Array(encoder));
+      }
+      return;
+    }
+
+    if (channel === CH_SLIDES_SYNC) {
+      const decoder = decoding.createDecoder(payload);
+      const encoder = encoding.createEncoder();
+      encoding.writeUint8(encoder, CH_SLIDES_SYNC);
+      syncProtocol.readSyncMessage(decoder, encoder, this.slidesYdoc, 'remote');
+      if (encoding.length(encoder) > 1 && this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(encoding.toUint8Array(encoder));
+      }
+      return;
+    }
+
+    if (channel === CH_DOC_AWARENESS) {
+      const decoder = decoding.createDecoder(payload);
+      awarenessProtocol.applyAwarenessUpdate(
+        this.docAwareness,
+        decoding.readVarUint8Array(decoder),
+        'remote'
+      );
+      return;
+    }
+
+    if (channel === CH_SLIDES_AWARENESS) {
+      const decoder = decoding.createDecoder(payload);
+      awarenessProtocol.applyAwarenessUpdate(
+        this.slidesAwareness,
+        decoding.readVarUint8Array(decoder),
+        'remote'
+      );
+    }
+  }
+
+  private handleJsonMessage(msg: Record<string, unknown>): void {
+    const type = String(msg.type ?? '');
+    if (type === 'ROOM_SNAPSHOT') {
+      this.events.onSnapshot?.(msg.snapshot as RoomSnapshot, String(msg.selfId));
+    } else if (type === 'PARTICIPANT_VOICE') {
+      this.events.onVoiceUpdate?.({
+        userId: String(msg.userId),
+        isMuted: Boolean(msg.isMuted),
+        isSpeaking: Boolean(msg.isSpeaking),
+        audioLevel: Number(msg.audioLevel ?? 0),
+      });
+    } else if (type === 'PEER_JOINED') {
+      this.events.onPeerJoined?.(String(msg.userId));
+    } else if (type === 'PEER_LEFT') {
+      this.events.onPeerLeft?.(String(msg.userId));
+    } else if (type === 'WEBRTC_SIGNAL') {
+      this.events.onWebRtcSignal?.(String(msg.fromUserId), msg.signal);
+    } else if (type === 'LASER_POINTER') {
+      this.events.onLaserPointer?.({
+        userId: String(msg.userId),
+        name: String(msg.name),
+        color: String(msg.color),
+        slideIndex: Number(msg.slideIndex ?? 0),
+        x: Number(msg.x ?? 0),
+        y: Number(msg.y ?? 0),
+        active: Boolean(msg.active),
+        updatedAt: Date.now(),
+      });
+    } else if (type === 'CHAT_MESSAGE') {
+      this.events.onChatMessage?.(msg.message as ChatMessage);
+    } else if (type === 'CHAT_UPDATED') {
+      this.events.onChatUpdated?.(String(msg.messageId), Boolean(msg.isDecision));
+    } else if (type === 'FORCE_FOLLOW_SYNC') {
+      this.events.onForceFollowSync?.(msg.presenter as PresenterState);
+    } else if (type === 'HOST_NOTICE') {
+      this.events.onHostNotice?.({
+        id: `${Date.now()}-${Math.random()}`,
+        level: (msg.level as ToastNotice['level']) || 'info',
+        message: String(msg.message ?? ''),
+      });
+    } else if (type === 'REACTION' && msg.reaction) {
+      this.events.onReaction?.(msg.reaction as MeetingReaction);
+    } else if (type === 'CAPTION_LINE' && msg.caption) {
+      this.events.onCaptionLine?.(msg.caption as CaptionEntry);
+    } else if (type === 'SCREEN_SHARE_STATE') {
+      this.events.onScreenShareState?.({
+        userId: String(msg.userId ?? ''),
+        userName: String(msg.userName ?? 'Participant'),
+        active: Boolean(msg.active),
+      });
+    } else if (type === 'KICKED') {
+      this.closedManually = true;
+      this.events.onKicked?.(String(msg.reason ?? 'Removed by host'));
+    } else if (type === 'MEETING_ENDED') {
+      this.events.onMeetingEnded?.(Number(msg.endedAt ?? Date.now()));
+    }
+  }
+
+  public sendJson(payload: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  public sendVoiceState(isMuted: boolean, isSpeaking: boolean, audioLevel: number): void {
+    this.sendJson({ type: 'VOICE_STATE', isMuted, isSpeaking, audioLevel });
+  }
+
+  public sendRaiseHand(raised: boolean): void {
+    this.sendJson({ type: 'RAISE_HAND', raised });
+  }
+
+  public sendWebRtcSignal(targetUserId: string, signal: unknown): void {
+    this.sendJson({ type: 'WEBRTC_SIGNAL', targetUserId, signal });
+  }
+
+  public sendPresenterNav(activeWorkspace: 'slides' | 'doc', activeSlideIndex: number): void {
+    this.sendJson({ type: 'PRESENTER_NAV', activeWorkspace, activeSlideIndex });
+  }
+
+  public sendLaserPointer(slideIndex: number, x: number, y: number, active: boolean): void {
+    this.sendJson({ type: 'LASER_POINTER', slideIndex, x, y, active });
+  }
+
+  public sendChat(content: string, isDecision = false): void {
+    this.sendJson({ type: 'CHAT_SEND', content, isDecision });
+  }
+
+  public toggleChatDecision(messageId: string, isDecision: boolean): void {
+    this.sendJson({ type: 'CHAT_TOGGLE_DECISION', messageId, isDecision });
+  }
+
+  public sendReaction(emoji: string): void {
+    this.sendJson({ type: 'REACTION', emoji });
+  }
+
+  public sendCaptionLine(text: string, sourceLang: string): void {
+    this.sendJson({ type: 'CAPTION_LINE', text, sourceLang });
+  }
+
+  public sendScreenShareState(active: boolean): void {
+    this.sendJson({ type: 'SCREEN_SHARE_STATE', active });
+  }
+
+  public sendReportAbuse(targetName: string, reason: string): void {
+    this.sendJson({ type: 'REPORT_ABUSE', targetName, reason });
+  }
+
+  public sendHostAction(action: string, params: Record<string, unknown> = {}): void {
+    this.sendJson({ type: 'HOST_ACTION', action, ...params });
+  }
+
+  public updatePolicies(policies: Partial<RoomPolicies>): void {
+    this.sendHostAction('UPDATE_POLICIES', { policies });
+  }
+
+  public setParticipantRole(targetUserId: string, role: Role): void {
+    this.sendHostAction('PARTICIPANT_ROLE', { targetUserId, role });
+  }
+
+  public destroy(): void {
+    this.closedManually = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+    }
+    this.authUnsubscribe?.();
+    this.authUnsubscribe = null;
+    this.docYdoc.off('update', this.handleLocalDocUpdate);
+    this.slidesYdoc.off('update', this.handleLocalSlidesUpdate);
+    this.docAwareness.off('update', this.handleLocalDocAwareness);
+    this.slidesAwareness.off('update', this.handleLocalSlidesAwareness);
+    this.docAwareness.destroy();
+    this.slidesAwareness.destroy();
+    this.ws?.close();
+    this.docYdoc.destroy();
+    this.slidesYdoc.destroy();
+  }
+}
+
+export function readSlidesFromYDoc(slidesYdoc: Y.Doc): SlideData[] {
+  const slideOrder = slidesYdoc.getArray<string>('slideOrder');
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+  const result: SlideData[] = [];
+
+  for (const slideId of slideOrder.toArray()) {
+    const sMap = slidesMap.get(slideId);
+    if (!sMap) continue;
+    const elOrder = sMap.get('elementOrder') as Y.Array<string> | undefined;
+    const elMap = sMap.get('elementsMap') as Y.Map<Y.Map<unknown>> | undefined;
+    const elements: SlideElement[] = [];
+
+    if (elOrder && elMap) {
+      for (const elId of elOrder.toArray()) {
+        const item = elMap.get(elId);
+        if (!item) continue;
+        let rows: string[][] | undefined;
+        const rowsJson = item.get('rowsJson');
+        if (typeof rowsJson === 'string') {
+          try {
+            rows = JSON.parse(rowsJson) as string[][];
+          } catch {
+            rows = undefined;
+          }
+        }
+        elements.push({
+          id: String(item.get('id') ?? elId),
+          type: (item.get('type') as SlideElement['type']) ?? 'text',
+          x: Number(item.get('x') ?? 80),
+          y: Number(item.get('y') ?? 80),
+          w: Number(item.get('w') ?? 320),
+          h: Number(item.get('h') ?? 100),
+          zIndex: Number(item.get('zIndex') ?? 1),
+          text: item.get('text') !== undefined ? String(item.get('text')) : undefined,
+          rows,
+          fontSize: item.get('fontSize') !== undefined ? Number(item.get('fontSize')) : undefined,
+          fontWeight: (item.get('fontWeight') as 'normal' | 'bold' | undefined) ?? undefined,
+          textAlign: (item.get('textAlign') as 'left' | 'center' | 'right' | undefined) ?? undefined,
+          color: item.get('color') !== undefined ? String(item.get('color')) : undefined,
+          bgColor: item.get('bgColor') !== undefined ? String(item.get('bgColor')) : undefined,
+          borderColor:
+            item.get('borderColor') !== undefined ? String(item.get('borderColor')) : undefined,
+          src: item.get('src') !== undefined ? String(item.get('src')) : undefined,
+        });
+      }
+    }
+
+    elements.sort((a, b) => a.zIndex - b.zIndex);
+    result.push({
+      id: String(sMap.get('id') ?? slideId),
+      title: String(sMap.get('title') ?? 'Slide'),
+      background: String(sMap.get('background') ?? '#ffffff'),
+      notes: String(sMap.get('notes') ?? ''),
+      elements,
+    });
+  }
+  return result;
+}
+
+export function createSlideInYDoc(slidesYdoc: Y.Doc, title?: string): string {
+  const slideId = `slide-${Math.random().toString(36).slice(2, 10)}`;
+  const elId1 = `el-${Math.random().toString(36).slice(2, 10)}`;
+  const slideOrder = slidesYdoc.getArray<string>('slideOrder');
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+
+  slidesYdoc.transact(() => {
+    const sMap = new Y.Map<unknown>();
+    sMap.set('id', slideId);
+    sMap.set('title', title || `Slide ${slideOrder.length + 1}`);
+    sMap.set('background', '#ffffff');
+    sMap.set('notes', '');
+
+    const elOrder = new Y.Array<string>();
+    const elMap = new Y.Map<Y.Map<unknown>>();
+
+    const heading = new Y.Map<unknown>();
+    heading.set('id', elId1);
+    heading.set('type', 'heading');
+    heading.set('x', 80);
+    heading.set('y', 64);
+    heading.set('w', 1000);
+    heading.set('h', 72);
+    heading.set('zIndex', 1);
+    heading.set('text', title || `Slide ${slideOrder.length + 1}`);
+    heading.set('fontSize', 36);
+    heading.set('fontWeight', 'bold');
+    heading.set('color', '#09090b');
+    heading.set('textAlign', 'left');
+
+    elOrder.push([elId1]);
+    elMap.set(elId1, heading);
+    sMap.set('elementOrder', elOrder);
+    sMap.set('elementsMap', elMap);
+    slidesMap.set(slideId, sMap);
+    slideOrder.push([slideId]);
+  });
+
+  return slideId;
+}
+
+export function deleteSlideInYDoc(slidesYdoc: Y.Doc, slideId: string): void {
+  const slideOrder = slidesYdoc.getArray<string>('slideOrder');
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+  if (slideOrder.length <= 1) return;
+
+  slidesYdoc.transact(() => {
+    const idx = slideOrder.toArray().indexOf(slideId);
+    if (idx !== -1) slideOrder.delete(idx, 1);
+    slidesMap.delete(slideId);
+  });
+}
+
+export function updateSlideMetaInYDoc(
+  slidesYdoc: Y.Doc,
+  slideId: string,
+  patch: Partial<Pick<SlideData, 'title' | 'background' | 'notes'>>
+): void {
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+  const sMap = slidesMap.get(slideId);
+  if (!sMap) return;
+  slidesYdoc.transact(() => {
+    if (patch.title !== undefined) sMap.set('title', patch.title);
+    if (patch.background !== undefined) sMap.set('background', patch.background);
+    if (patch.notes !== undefined) sMap.set('notes', patch.notes);
+  });
+}
+
+export function addSlideElementInYDoc(
+  slidesYdoc: Y.Doc,
+  slideId: string,
+  element: Omit<SlideElement, 'id'>
+): string {
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+  const sMap = slidesMap.get(slideId);
+  const elId = `el-${Math.random().toString(36).slice(2, 10)}`;
+  if (!sMap) return elId;
+
+  slidesYdoc.transact(() => {
+    const elOrder = sMap.get('elementOrder') as Y.Array<string>;
+    const elMap = sMap.get('elementsMap') as Y.Map<Y.Map<unknown>>;
+    const item = new Y.Map<unknown>();
+    item.set('id', elId);
+    item.set('type', element.type);
+    item.set('x', element.x);
+    item.set('y', element.y);
+    item.set('w', element.w);
+    item.set('h', element.h);
+    item.set('zIndex', element.zIndex);
+    if (element.text !== undefined) item.set('text', element.text);
+    if (element.rows !== undefined) item.set('rowsJson', JSON.stringify(element.rows));
+    if (element.fontSize !== undefined) item.set('fontSize', element.fontSize);
+    if (element.fontWeight !== undefined) item.set('fontWeight', element.fontWeight);
+    if (element.textAlign !== undefined) item.set('textAlign', element.textAlign);
+    if (element.color !== undefined) item.set('color', element.color);
+    if (element.bgColor !== undefined) item.set('bgColor', element.bgColor);
+    if (element.borderColor !== undefined) item.set('borderColor', element.borderColor);
+    if (element.src !== undefined) item.set('src', element.src);
+
+    elMap.set(elId, item);
+    elOrder.push([elId]);
+  });
+
+  return elId;
+}
+
+export function updateSlideElementInYDoc(
+  slidesYdoc: Y.Doc,
+  slideId: string,
+  elementId: string,
+  patch: Partial<SlideElement>
+): void {
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+  const sMap = slidesMap.get(slideId);
+  if (!sMap) return;
+  const elMap = sMap.get('elementsMap') as Y.Map<Y.Map<unknown>> | undefined;
+  const item = elMap?.get(elementId);
+  if (!item) return;
+
+  slidesYdoc.transact(() => {
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === 'rows' && v !== undefined) {
+        item.set('rowsJson', JSON.stringify(v));
+      } else if (v !== undefined) {
+        item.set(k, v);
+      }
+    }
+  });
+}
+
+export function deleteSlideElementInYDoc(
+  slidesYdoc: Y.Doc,
+  slideId: string,
+  elementId: string
+): void {
+  const slidesMap = slidesYdoc.getMap<Y.Map<unknown>>('slidesMap');
+  const sMap = slidesMap.get(slideId);
+  if (!sMap) return;
+  const elOrder = sMap.get('elementOrder') as Y.Array<string>;
+  const elMap = sMap.get('elementsMap') as Y.Map<Y.Map<unknown>>;
+
+  slidesYdoc.transact(() => {
+    const idx = elOrder.toArray().indexOf(elementId);
+    if (idx !== -1) elOrder.delete(idx, 1);
+    elMap.delete(elementId);
+  });
+}

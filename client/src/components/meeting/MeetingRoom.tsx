@@ -1,0 +1,1221 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Clock,
+  Copy,
+  Download,
+  FileText,
+  MessageSquare,
+  Mic,
+  MicOff,
+  MonitorOff,
+  Presentation,
+  Shield,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  getExportDocxUrl,
+  getExportPptxUrl,
+  translateSpeechText,
+} from '@/services/api';
+import { getAudioPreferences } from '@/services/audioPrefs';
+import { RoomRealtimeClient } from '@/services/roomClient';
+import { ScreenShareManager } from '@/services/screenShare';
+import { getSupabaseAccessToken, supabase } from '@/services/supabase';
+import { type AudioDeviceInfo, VoiceEngine } from '@/services/voiceEngine';
+import type {
+  CaptionEntry,
+  LaserCursor,
+  MeetingReaction,
+  Participant,
+  RoomSnapshot,
+  StageBackgroundEffect,
+  StageViewLayout,
+  ToastNotice,
+} from '@/types';
+import {
+  effectiveCanEditDoc,
+  effectiveCanEditSlides,
+  effectiveCanSpeak,
+  effectiveCanUseTools,
+} from '@/lib/permissions';
+import { AddPeopleDialog } from './AddPeopleDialog';
+import { ChatPanel } from './ChatPanel';
+import { HostControllerPanel } from './HostControllerPanel';
+import { MeetingBottomBar, type MoreMenuAction } from './MeetingBottomBar';
+import { type ActiveMeetingModal, MeetingModals } from './MeetingModals';
+import { ParticipantsPanel } from './ParticipantsPanel';
+import { SlideWorkspace } from './SlideWorkspace';
+import { UsersStageGrid } from './UsersStageGrid';
+import { WordWorkspace } from './WordWorkspace';
+
+interface MeetingRoomProps {
+  token: string;
+  initialParticipantId: string;
+  initialRoom: RoomSnapshot;
+  onLeaveRoom: () => void;
+}
+
+interface SpeechRecognitionInstance {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionResultEventLike) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface SpeechRecognitionResultEventLike {
+  resultIndex: number;
+  results: ArrayLike<{
+    isFinal: boolean;
+    0: { transcript: string };
+  }>;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function getBackgroundOverlayClass(effect: StageBackgroundEffect): string {
+  switch (effect) {
+    case 'aurora':
+      return 'bg-gradient-to-br from-violet-400/20 via-fuchsia-300/15 to-cyan-300/20 backdrop-blur-[2px]';
+    case 'mist':
+      return 'bg-white/25 backdrop-blur-xs';
+    case 'deep':
+      return 'bg-indigo-950/20 backdrop-blur-xs';
+    default:
+      return '';
+  }
+}
+
+export function MeetingRoom({
+  token,
+  initialParticipantId,
+  initialRoom,
+  onLeaveRoom,
+}: MeetingRoomProps) {
+  const [room, setRoom] = useState<RoomSnapshot>(initialRoom);
+  const [selfId, setSelfId] = useState(initialParticipantId);
+  const [stageMode, setStageMode] = useState<'users' | 'screen' | 'doc' | 'slides'>('users');
+  const [rightTab, setRightTab] = useState<'host' | 'participants' | 'chat'>('participants');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [followPresenter, setFollowPresenter] = useState(true);
+  const [connStatus, setConnStatus] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'closed'
+  >('connecting');
+
+  const [micMuted, setMicMuted] = useState(true);
+  const [micMode, setMicMode] = useState<'pending' | 'live' | 'listen-only' | 'test-tone'>(
+    'pending'
+  );
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [pttActive, setPttActive] = useState(false);
+
+  const [viewLayout, setViewLayout] = useState<StageViewLayout>('auto');
+  const [pinnedUserId, setPinnedUserId] = useState<string | null>(null);
+  const [bgEffect, setBgEffect] = useState<StageBackgroundEffect>('default');
+  const [activeModal, setActiveModal] = useState<ActiveMeetingModal>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPipOpen, setIsPipOpen] = useState(false);
+
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [remoteScreens, setRemoteScreens] = useState<Record<string, MediaStream>>({});
+  const [remoteShareMeta, setRemoteShareMeta] = useState<{
+    userId: string;
+    userName: string;
+  } | null>(null);
+
+  const [reactions, setReactions] = useState<MeetingReaction[]>([]);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
+  const [translateEnabled, setTranslateEnabled] = useState(false);
+  const [speakTranslation, setSpeakTranslation] = useState(false);
+  const [sourceLang, setSourceLang] = useState('en-US');
+  const [targetLang, setTargetLang] = useState('hi');
+  const [captionLines, setCaptionLines] = useState<CaptionEntry[]>([]);
+  const [interimCaption, setInterimCaption] = useState('');
+
+  const [laserCursors, setLaserCursors] = useState<LaserCursor[]>([]);
+  const [notices, setNotices] = useState<ToastNotice[]>([]);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [addOthersOpen, setAddOthersOpen] = useState(false);
+  const [kickedReason, setKickedReason] = useState<string | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [supabaseToken, setSupabaseToken] = useState('');
+
+  const clientRef = useRef<RoomRealtimeClient | null>(null);
+  const voiceRef = useRef<VoiceEngine | null>(null);
+  const screenRef = useRef<ScreenShareManager | null>(null);
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const roomRef = useRef<RoomSnapshot>(initialRoom);
+  const translateRef = useRef({
+    translateEnabled: false,
+    speakTranslation: false,
+    targetLang: 'hi',
+  });
+
+  roomRef.current = room;
+  translateRef.current = {
+    translateEnabled,
+    speakTranslation,
+    targetLang,
+  };
+
+  useEffect(() => {
+    void getSupabaseAccessToken().then((tok) => setSupabaseToken(tok || ''));
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_evt, session) => {
+      setSupabaseToken(session?.access_token ?? '');
+    });
+    return () => subscription.unsubscribe();
+  }, []);
+
+  const pushNotice = useCallback((level: ToastNotice['level'], message: string) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setNotices((prev) => [...prev.slice(-3), { id, level, message }]);
+    window.setTimeout(() => {
+      setNotices((prev) => prev.filter((n) => n.id !== id));
+    }, 4500);
+  }, []);
+
+  const appendIncomingCaption = useCallback(async (incoming: CaptionEntry) => {
+    const {
+      translateEnabled: shouldTranslate,
+      speakTranslation: shouldSpeak,
+      targetLang: dstLang,
+    } = translateRef.current;
+
+    let finalEntry = incoming;
+    const srcShort = incoming.sourceLang.split('-')[0].toLowerCase();
+
+    if (shouldTranslate && srcShort !== dstLang.toLowerCase()) {
+      try {
+        const res = await translateSpeechText({
+          text: incoming.text,
+          sourceLang: incoming.sourceLang,
+          targetLang: dstLang,
+        });
+        finalEntry = {
+          ...incoming,
+          translatedText: res.translatedText,
+          targetLang: dstLang,
+        };
+        if (shouldSpeak && 'speechSynthesis' in window) {
+          const utterance = new SpeechSynthesisUtterance(res.translatedText);
+          utterance.lang = dstLang;
+          window.speechSynthesis.speak(utterance);
+        }
+      } catch {
+        // fallback cleanly to original caption line
+      }
+    }
+
+    setCaptionLines((prev) => [...prev.slice(-3), finalEntry]);
+  }, []);
+
+  useEffect(() => {
+    const client = new RoomRealtimeClient(token, {});
+    const voice = new VoiceEngine(client, initialParticipantId, (st) => {
+      setMicMuted(st.muted);
+      setMicMode(st.micMode);
+      if (st.error) {
+        pushNotice('warning', st.error);
+      }
+    });
+    const screen = new ScreenShareManager(client, initialParticipantId, {
+      onLocalStream: (stream) => {
+        setLocalScreenStream(stream);
+        setStageMode(stream ? 'screen' : 'users');
+      },
+      onRemoteStream: (userId, stream) => {
+        setRemoteScreens((prev) => {
+          const next = { ...prev };
+          if (stream) {
+            next[userId] = stream;
+          } else {
+            delete next[userId];
+          }
+          return next;
+        });
+        if (stream) {
+          setStageMode('screen');
+        }
+      },
+    });
+
+    clientRef.current = client;
+    voiceRef.current = voice;
+    screenRef.current = screen;
+
+    client.updateEvents({
+      onConnectionStatus: (st) => setConnStatus(st),
+      onSnapshot: (snapshot, nextSelfId) => {
+        setRoom(snapshot);
+        setSelfId(nextSelfId);
+        const me = snapshot.participants.find((p) => p.id === nextSelfId);
+        if (me) {
+          client.setLocalUserAwareness({
+            userId: me.id,
+            name: me.name,
+            color: me.color,
+          });
+        }
+        voice.syncRoomState(snapshot.participants, snapshot.policies);
+        const onlineIds = snapshot.participants.filter((p) => p.online).map((p) => p.id);
+        voice.connectToPeers(onlineIds);
+      },
+      onVoiceUpdate: ({ userId, isMuted, isSpeaking, audioLevel }) => {
+        setRoom((prev) => {
+          const updatedParticipants = prev.participants.map((p) =>
+            p.id === userId ? { ...p, isMuted, isSpeaking, audioLevel } : p
+          );
+          voice.syncRoomState(updatedParticipants, prev.policies);
+          return { ...prev, participants: updatedParticipants };
+        });
+      },
+      onPeerJoined: (peerId) => {
+        voice.handlePeerJoined(peerId);
+        void screen.handlePeerJoined(peerId);
+      },
+      onPeerLeft: (peerId) => {
+        voice.handlePeerLeft(peerId);
+        screen.handlePeerLeft(peerId);
+        setRemoteShareMeta((prev) => (prev?.userId === peerId ? null : prev));
+      },
+      onWebRtcSignal: (fromId, sig) => {
+        void voice.handleSignal(fromId, sig);
+        void screen.handleSignal(fromId, sig);
+      },
+      onLaserPointer: (cursor) => {
+        setLaserCursors((prev) => {
+          const rest = prev.filter((c) => c.userId !== cursor.userId);
+          return cursor.active ? [...rest, cursor] : rest;
+        });
+      },
+      onChatMessage: (msg) => {
+        setRoom((prev) => ({
+          ...prev,
+          chat: prev.chat.some((c) => c.id === msg.id) ? prev.chat : [...prev.chat, msg],
+        }));
+      },
+      onChatUpdated: (messageId, isDecision) => {
+        setRoom((prev) => ({
+          ...prev,
+          chat: prev.chat.map((c) => (c.id === messageId ? { ...c, isDecision } : c)),
+        }));
+      },
+      onForceFollowSync: (presenter) => {
+        setFollowPresenter(true);
+        setStageMode(presenter.activeWorkspace);
+        setRoom((prev) => ({ ...prev, presenter }));
+        pushNotice('info', 'Synchronized to presenter view.');
+      },
+      onHostNotice: (n) => pushNotice(n.level, n.message),
+      onReaction: (reaction) => {
+        setReactions((prev) => [...prev.slice(-8), reaction]);
+        window.setTimeout(() => {
+          setReactions((prev) => prev.filter((r) => r.id !== reaction.id));
+        }, 3500);
+      },
+      onCaptionLine: (caption) => {
+        void appendIncomingCaption(caption);
+      },
+      onScreenShareState: ({ userId, userName, active }) => {
+        if (userId === initialParticipantId) return;
+        setRemoteShareMeta(active ? { userId, userName } : null);
+        if (!active) {
+          setRemoteScreens((prev) => {
+            const next = { ...prev };
+            delete next[userId];
+            return next;
+          });
+        }
+      },
+      onKicked: (reason) => setKickedReason(reason),
+      onMeetingEnded: (endedAt) => {
+        setRoom((prev) => ({ ...prev, status: 'ENDED', endedAt }));
+      },
+    });
+
+    const prefs = getAudioPreferences();
+    if (prefs.defaultMicDeviceId) {
+      setSelectedDeviceId(prefs.defaultMicDeviceId);
+    }
+    void voice.initMicrophone(prefs.defaultMicDeviceId || undefined).then(async () => {
+      const devs = await voice.listInputDevices();
+      setAudioDevices(devs);
+      if (!prefs.joinMuted) {
+        voice.setMuted(false);
+      }
+    });
+
+    return () => {
+      screen.destroy();
+      voice.destroy();
+      client.destroy();
+      clientRef.current = null;
+      voiceRef.current = null;
+      screenRef.current = null;
+    };
+  }, [token, initialParticipantId, pushNotice, appendIncomingCaption]);
+
+  // Web Speech API listener when Live Captions or Translate Speech is enabled
+  useEffect(() => {
+    const active = captionsEnabled || translateEnabled;
+    if (!active) {
+      setInterimCaption('');
+      return;
+    }
+
+    const SpeechRec = getSpeechRecognitionCtor();
+    if (!SpeechRec) return;
+
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = sourceLang;
+    let stopped = false;
+
+    rec.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        const txt = res[0]?.transcript?.trim() ?? '';
+        if (!txt) continue;
+        if (res.isFinal) {
+          clientRef.current?.sendCaptionLine(txt, sourceLang);
+          setInterimCaption('');
+        } else {
+          interim += `${txt} `;
+        }
+      }
+      if (interim.trim()) setInterimCaption(interim.trim());
+    };
+
+    rec.onerror = () => {
+      // keep silent; manual caption fallback remains ready
+    };
+
+    rec.onend = () => {
+      if (!stopped) {
+        try {
+          rec.start();
+        } catch {
+          // ignore restart error
+        }
+      }
+    };
+
+    try {
+      rec.start();
+    } catch {
+      // ignore permission/availability error
+    }
+
+    return () => {
+      stopped = true;
+      try {
+        rec.stop();
+      } catch {
+        // ignore stop error
+      }
+    };
+  }, [captionsEnabled, translateEnabled, sourceLang]);
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  useEffect(() => {
+    const updateTimer = () => {
+      const current = Date.now();
+      const end = room.endedAt ?? current;
+      setNowMs(current);
+      setElapsedSec(Math.max(0, Math.floor((end - room.createdAt) / 1000)));
+    };
+    updateTimer();
+    const t = window.setInterval(updateTimer, 1000);
+    return () => window.clearInterval(t);
+  }, [room.createdAt, room.endedAt]);
+
+  const activeRemoteScreenEntry = useMemo(() => {
+    const entries = Object.entries(remoteScreens);
+    if (entries.length === 0) return null;
+    const [uid, stream] = entries[0];
+    return { uid, stream };
+  }, [remoteScreens]);
+
+  const displayedScreenStream = localScreenStream || activeRemoteScreenEntry?.stream || null;
+
+  useEffect(() => {
+    if (screenVideoRef.current) {
+      screenVideoRef.current.srcObject = displayedScreenStream;
+    }
+  }, [displayedScreenStream, stageMode]);
+
+  const self = useMemo<Participant>(() => {
+    return (
+      room.participants.find((p) => p.id === selfId) ?? {
+        id: selfId,
+        authUserId: '',
+        roomId: room.id,
+        email: '',
+        name: 'Participant',
+        color: '#2563eb',
+        role: 'VIEWER',
+        canSpeak: false,
+        forceMuted: false,
+        isMuted: true,
+        isSpeaking: false,
+        audioLevel: 0,
+        handRaised: false,
+        handRaisedAt: null,
+        canEditDoc: false,
+        canEditSlide: false,
+        online: true,
+        joinedAt: Date.now(),
+      }
+    );
+  }, [room.participants, room.id, selfId]);
+
+  const isController = self.role === 'HOST' || self.role === 'CO_HOST';
+  const isPresenterOrHost = isController || self.id === room.presenter.presenterId;
+  const canUseTools = effectiveCanUseTools(room, self);
+  const canEditDoc = effectiveCanEditDoc(room, self);
+  const canEditSlides = effectiveCanEditSlides(room, self);
+  const canSpeak = effectiveCanSpeak(room, self);
+
+  useEffect(() => {
+    if (!canUseTools && (stageMode === 'doc' || stageMode === 'slides')) {
+      setStageMode('users');
+      pushNotice('warning', 'Host restricted Word & PPT tools access.');
+    }
+  }, [canUseTools, stageMode, pushNotice]);
+
+  const toggleMic = useCallback(() => {
+    if (!voiceRef.current) return;
+    voiceRef.current.setMuted(!voiceRef.current.isMuted());
+  }, []);
+
+  const toggleHand = useCallback(() => {
+    clientRef.current?.sendRaiseHand(!self.handRaised);
+  }, [self.handRaised]);
+
+  useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target.isContentEditable
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      if (e.code === 'KeyM' && !e.repeat) {
+        e.preventDefault();
+        toggleMic();
+      } else if (e.code === 'KeyH' && !e.repeat) {
+        e.preventDefault();
+        toggleHand();
+      } else if (
+        e.code === 'Space' &&
+        !e.repeat &&
+        getAudioPreferences().pushToTalk &&
+        voiceRef.current?.isMuted()
+      ) {
+        e.preventDefault();
+        if (voiceRef.current.setMuted(false)) setPttActive(true);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && pttActive) {
+        e.preventDefault();
+        voiceRef.current?.setMuted(true);
+        setPttActive(false);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [toggleMic, toggleHand, pttActive]);
+
+  const presenterParticipant = room.participants.find(
+    (p) => p.id === room.presenter.presenterId
+  );
+
+  const formattedTime = `${String(Math.floor(elapsedSec / 3600)).padStart(2, '0')}:${String(
+    Math.floor((elapsedSec % 3600) / 60)
+  ).padStart(2, '0')}:${String(elapsedSec % 60).padStart(2, '0')}`;
+
+  const scheduledEndAt = room.policies.scheduledEndAt ?? null;
+  const remainingSec = scheduledEndAt ? Math.max(0, Math.ceil((scheduledEndAt - nowMs) / 1000)) : null;
+  const formattedRemaining =
+    remainingSec !== null
+      ? `${String(Math.floor(remainingSec / 3600)).padStart(2, '0')}:${String(
+          Math.floor((remainingSec % 3600) / 60)
+        ).padStart(2, '0')}:${String(remainingSec % 60).padStart(2, '0')}`
+      : null;
+
+  const switchStageTool = (mode: 'users' | 'doc' | 'slides') => {
+    if ((mode === 'doc' || mode === 'slides') && !canUseTools) {
+      pushNotice('warning', 'Word & PPT tools access restricted by host.');
+      return;
+    }
+    if (mode !== 'users' && room.policies.lockFreeRoam && !isPresenterOrHost) {
+      pushNotice('warning', 'Host locked participants to presenter view.');
+      return;
+    }
+    setStageMode(mode);
+    if ((mode === 'doc' || mode === 'slides') && isPresenterOrHost) {
+      clientRef.current?.sendPresenterNav(mode, room.presenter.activeSlideIndex);
+    } else if (followPresenter && mode !== 'users') {
+      setFollowPresenter(false);
+    }
+  };
+
+  const handleToggleScreenShare = async () => {
+    if (!screenRef.current) return;
+    if (localScreenStream) {
+      screenRef.current.stopShare();
+      return;
+    }
+    try {
+      const peerIds = roomRef.current.participants
+        .filter((p) => p.online && p.id !== selfId)
+        .map((p) => p.id);
+      await screenRef.current.startShare(peerIds);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to start screen sharing.';
+      pushNotice('warning', msg);
+    }
+  };
+
+  const handleToggleDrawerTab = (tab: 'host' | 'participants' | 'chat') => {
+    if (drawerOpen && rightTab === tab) {
+      setDrawerOpen(false);
+    } else {
+      setRightTab(tab);
+      setDrawerOpen(true);
+    }
+  };
+
+  const handleMoreAction = async (action: MoreMenuAction) => {
+    if (action === 'full-screen') {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch {
+        pushNotice('warning', 'Fullscreen is unavailable in this browser window.');
+      }
+      return;
+    }
+    if (action === 'pip') {
+      setIsPipOpen((prev) => !prev);
+      return;
+    }
+    setActiveModal(action);
+  };
+
+  const copyInvite = async () => {
+    const url = `${window.location.origin}/room/${encodeURIComponent(room.code)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedInvite(true);
+      window.setTimeout(() => setCopiedInvite(false), 1800);
+    } catch {
+      pushNotice('info', `Room link: ${url}`);
+    }
+  };
+
+  const pendingCount =
+    room.waitingRoom.length + room.participants.filter((p) => p.handRaised).length;
+  const client = clientRef.current;
+  const speechSupported = Boolean(getSpeechRecognitionCtor());
+  const screenPresenterName = localScreenStream
+    ? `${self.name} (You)`
+    : remoteShareMeta?.userName ||
+      room.participants.find((p) => p.id === activeRemoteScreenEntry?.uid)?.name ||
+      'Presenter';
+
+  const pipFeaturedParticipant =
+    room.participants.find((p) => p.id === pinnedUserId) ||
+    room.participants.find((p) => p.isSpeaking && !p.isMuted && p.id !== selfId) ||
+    self;
+
+  return (
+    <div className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-transparent text-slate-900">
+      {/* Optional ambient backdrop effect */}
+      {bgEffect !== 'default' && (
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none fixed inset-0 z-0 transition-all duration-300 ${getBackgroundOverlayClass(
+            bgEffect
+          )}`}
+        />
+      )}
+
+      {/* Minimal Top Bar */}
+      <header className="relative z-10 no-print border-b glass-bar pl-14 md:pl-5 pr-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h1 className="text-sm font-semibold text-slate-900 truncate">{room.title}</h1>
+          <span className="text-[11px] font-mono px-2 py-0.5 rounded-md glass-subpanel text-slate-800 shrink-0">
+            {room.code}
+          </span>
+          <span
+            className={`h-2 w-2 rounded-full shrink-0 ${
+              connStatus === 'connected' ? 'bg-emerald-500' : 'bg-amber-500'
+            }`}
+            title={`Connection: ${connStatus}`}
+          />
+          {formattedRemaining && (
+            <span
+              className={`hidden sm:inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md border shrink-0 ${
+                remainingSec !== null && remainingSec <= 300
+                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-900'
+                  : 'glass-subpanel text-slate-700'
+              }`}
+              title="Scheduled meeting end countdown"
+            >
+              <Clock className="h-3 w-3" />
+              Ends in {formattedRemaining}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {stageMode !== 'users' && (
+            <button
+              type="button"
+              onClick={() => switchStageTool('users')}
+              className="px-3 py-1.5 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 inline-flex items-center gap-1.5 transition"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              All users
+            </button>
+          )}
+
+          {(stageMode === 'doc' || stageMode === 'slides') && (
+            <div className="hidden sm:flex items-center rounded-lg glass-subpanel p-0.5">
+              <button
+                type="button"
+                onClick={() => switchStageTool('slides')}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 transition ${
+                  stageMode === 'slides'
+                    ? 'glass-btn-primary text-white'
+                    : 'text-slate-700 hover:text-slate-950'
+                }`}
+              >
+                <Presentation className="h-3.5 w-3.5" /> PPT
+              </button>
+              <button
+                type="button"
+                onClick={() => switchStageTool('doc')}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 transition ${
+                  stageMode === 'doc'
+                    ? 'glass-btn-primary text-white'
+                    : 'text-slate-700 hover:text-slate-950'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5" /> Word
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setAddOthersOpen(true)}
+            className="px-3 py-1.5 rounded-full glass-btn-primary text-xs font-medium text-white flex items-center gap-1.5 transition"
+          >
+            <UserPlus className="h-3.5 w-3.5" />
+            <span>Add others</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void copyInvite()}
+            title="Copy meeting link"
+            className="px-2.5 py-1.5 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
+          >
+            {copiedInvite ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5 text-slate-600" /> Copy link
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Meeting Stage + On-Demand Right Drawer */}
+      <div className="relative z-10 flex-1 flex min-h-0">
+        <section className="relative flex-1 flex flex-col min-w-0 min-h-0">
+          {stageMode === 'users' && (
+            <UsersStageGrid
+              participants={room.participants}
+              selfId={selfId}
+              presenterId={room.presenter.presenterId}
+              layout={viewLayout}
+              pinnedUserId={pinnedUserId}
+              onTogglePin={(uid) => setPinnedUserId((prev) => (prev === uid ? null : uid))}
+            />
+          )}
+
+          {stageMode === 'screen' && (
+            <div className="flex-1 min-h-0 p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl glass-panel">
+                <div className="text-xs font-semibold text-slate-900">
+                  Screen share · {screenPresenterName}
+                </div>
+                <div className="flex items-center gap-2">
+                  {localScreenStream && (
+                    <button
+                      type="button"
+                      onClick={() => screenRef.current?.stopShare()}
+                      className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <MonitorOff className="h-3.5 w-3.5" /> Stop sharing
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setStageMode('users')}
+                    className="px-3 py-1 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900"
+                  >
+                    View all users
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 rounded-2xl glass-panel overflow-hidden flex items-center justify-center bg-slate-950/10 p-2">
+                {displayedScreenStream ? (
+                  <video
+                    ref={screenVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="max-h-full max-w-full rounded-xl object-contain"
+                  />
+                ) : (
+                  <div className="text-xs text-slate-600">
+                    Waiting for presenter video stream...
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {stageMode === 'slides' && client && (
+            <SlideWorkspace
+              client={client}
+              roomCode={room.code}
+              token={token}
+              authToken={supabaseToken}
+              selfId={selfId}
+              canEdit={canEditSlides}
+              isSlidesLocked={room.policies.slidesLocked}
+              isPresenterOrHost={isPresenterOrHost}
+              presenter={room.presenter}
+              presenterName={presenterParticipant?.name || 'Host'}
+              followPresenter={followPresenter}
+              lockFreeRoam={room.policies.lockFreeRoam}
+              onToggleFollow={setFollowPresenter}
+              laserCursors={laserCursors}
+              onNotice={pushNotice}
+            />
+          )}
+
+          {stageMode === 'doc' && client && (
+            <WordWorkspace
+              client={client}
+              roomCode={room.code}
+              token={token}
+              authToken={supabaseToken}
+              selfName={self.name}
+              selfColor={self.color}
+              canEdit={canEditDoc}
+              isDocLocked={room.policies.docLocked}
+              onNotice={pushNotice}
+            />
+          )}
+
+          {/* Live Reactions Overlay */}
+          {reactions.length > 0 && (
+            <div className="no-print pointer-events-none fixed bottom-24 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2">
+              {reactions.map((rx) => (
+                <div
+                  key={rx.id}
+                  className="vox-reaction-float rounded-full glass-panel px-3 py-1.5 flex items-center gap-1.5 text-sm shadow-lg"
+                >
+                  <span className="text-lg leading-none">{rx.emoji}</span>
+                  <span className="text-[11px] font-medium text-slate-900">{rx.userName}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Live Captions & Speech Translation Strip */}
+          {(captionsEnabled || translateEnabled) && (
+            <div
+              aria-label="Live captions"
+              className="no-print mx-auto mb-2.5 px-4 w-full max-w-2xl z-20"
+            >
+              <div className="rounded-2xl glass-menu px-4 py-2.5 space-y-1">
+                <div className="flex items-center justify-between text-[10px] font-medium text-slate-600">
+                  <span>
+                    {captionsEnabled ? 'Live captions' : 'Translator'} · {sourceLang}
+                    {translateEnabled ? ` → ${targetLang.toUpperCase()}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCaptionsEnabled(false);
+                      setTranslateEnabled(false);
+                    }}
+                    className="hover:text-slate-950"
+                  >
+                    Hide
+                  </button>
+                </div>
+
+                {captionLines.length === 0 && !interimCaption ? (
+                  <p className="text-xs text-slate-600">
+                    {speechSupported
+                      ? 'Listening for speech (speak cleanly or send a line from Translator)...'
+                      : 'Speech recognition unavailable in this browser. Use Translator input to broadcast a caption.'}
+                  </p>
+                ) : (
+                  <div className="space-y-1">
+                    {captionLines.slice(-2).map((line) => (
+                      <div key={line.id} className="text-xs text-slate-900">
+                        <span className="font-semibold">{line.userName}: </span>
+                        <span>{line.translatedText || line.text}</span>
+                        {line.translatedText && line.translatedText !== line.text && (
+                          <span className="text-[11px] text-slate-600 ml-2">({line.text})</span>
+                        )}
+                      </div>
+                    ))}
+                    {interimCaption && (
+                      <div className="text-xs italic text-slate-700">
+                        {self.name}: {interimCaption}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Picture-in-Picture Floating Mini Card */}
+          {isPipOpen && (
+            <aside
+              aria-label="Picture-in-picture window"
+              className="no-print fixed bottom-20 right-4 z-40 w-64 rounded-2xl glass-panel p-3 space-y-2.5 shadow-xl"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-slate-800">
+                  Picture-in-Picture
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsPipOpen(false)}
+                  aria-label="Close picture-in-picture"
+                  className="h-6 w-6 rounded-md glass-btn-secondary flex items-center justify-center text-slate-700"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="rounded-xl glass-subpanel p-3 flex items-center gap-3">
+                <div
+                  className="h-10 w-10 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0"
+                  style={{ backgroundColor: pipFeaturedParticipant.color || '#7c5dfa' }}
+                >
+                  {pipFeaturedParticipant.name.slice(0, 2).toUpperCase()}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-slate-900 truncate">
+                    {pipFeaturedParticipant.name}
+                  </div>
+                  <div className="text-[10px] text-slate-600">
+                    {pipFeaturedParticipant.isMuted ? 'Muted' : 'Speaking'} · {formattedTime}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleMic}
+                  className="h-7 w-7 rounded-lg glass-btn-secondary flex items-center justify-center text-slate-800"
+                  title="Toggle mute"
+                >
+                  {micMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </aside>
+          )}
+        </section>
+
+        {/* Right Slide-Over Panel (Opened via People / Chat / Host buttons) */}
+        {drawerOpen && (
+          <aside className="no-print w-80 border-l glass-bar flex flex-col min-h-0 shrink-0">
+            <div className="flex items-center border-b border-white/30">
+              <div className="grid grid-cols-3 flex-1">
+                <button
+                  type="button"
+                  onClick={() => setRightTab('participants')}
+                  className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                    rightTab === 'participants'
+                      ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Users className="h-3.5 w-3.5" />
+                  People ({room.participants.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRightTab('chat')}
+                  className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                    rightTab === 'chat'
+                      ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  Chat ({room.chat.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRightTab('host')}
+                  className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                    rightTab === 'host'
+                      ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Shield className="h-3.5 w-3.5" />
+                  Host
+                  {isController && pendingCount > 0 && (
+                    <span className="px-1.5 rounded-full text-[10px] glass-btn-primary text-white font-semibold">
+                      {pendingCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Close side panel"
+                className="px-2.5 py-2.5 text-slate-600 hover:text-slate-950"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0">
+              {client && rightTab === 'participants' && (
+                <ParticipantsPanel
+                  client={client}
+                  room={room}
+                  self={self}
+                  onAddPeople={() => setAddOthersOpen(true)}
+                />
+              )}
+              {client && rightTab === 'chat' && (
+                <ChatPanel client={client} messages={room.chat} self={self} />
+              )}
+              {client && rightTab === 'host' && (
+                <HostControllerPanel client={client} room={room} self={self} />
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Bottom Meeting Controls Bar */}
+      <div className="relative z-20">
+        <MeetingBottomBar
+          roomCode={room.code}
+          formattedTime={formattedTime}
+          micMuted={micMuted}
+          canSpeak={canSpeak}
+          canUseTools={canUseTools}
+          pttActive={pttActive}
+          handRaised={self.handRaised}
+          stageMode={stageMode}
+          isScreenSharing={Boolean(localScreenStream)}
+          captionsEnabled={captionsEnabled}
+          translateEnabled={translateEnabled}
+          speakTranslation={speakTranslation}
+          sourceLang={sourceLang}
+          targetLang={targetLang}
+          speechSupported={speechSupported}
+          isFullscreen={isFullscreen}
+          isPipOpen={isPipOpen}
+          rightTab={rightTab}
+          drawerOpen={drawerOpen}
+          participantCount={room.participants.length}
+          chatCount={room.chat.length}
+          pendingCount={pendingCount}
+          isController={isController}
+          onToggleMic={toggleMic}
+          onToggleHand={toggleHand}
+          onSendReaction={(emoji) => clientRef.current?.sendReaction(emoji)}
+          onSelectStageTool={switchStageTool}
+          onToggleScreenShare={() => void handleToggleScreenShare()}
+          onToggleCaptions={() => setCaptionsEnabled((v) => !v)}
+          onToggleTranslate={() => setTranslateEnabled((v) => !v)}
+          onToggleSpeakTranslation={() => setSpeakTranslation((v) => !v)}
+          onChangeSourceLang={setSourceLang}
+          onChangeTargetLang={setTargetLang}
+          onSubmitManualCaption={(text) => {
+            setCaptionsEnabled(true);
+            clientRef.current?.sendCaptionLine(text, sourceLang);
+          }}
+          onMoreAction={(action) => void handleMoreAction(action)}
+          onToggleDrawerTab={handleToggleDrawerTab}
+          onLeaveRoom={onLeaveRoom}
+        />
+      </div>
+
+      {/* Modals for Three-Dots Menu Items */}
+      <MeetingModals
+        openModal={activeModal}
+        onClose={() => setActiveModal(null)}
+        viewLayout={viewLayout}
+        onChangeViewLayout={(layout) => {
+          setViewLayout(layout);
+          pushNotice('info', `View changed to ${layout}.`);
+        }}
+        bgEffect={bgEffect}
+        onChangeBgEffect={(effect) => {
+          setBgEffect(effect);
+          pushNotice('info', `Background updated.`);
+        }}
+        participants={room.participants}
+        connStatus={connStatus}
+        micMode={micMode}
+        formattedTime={formattedTime}
+        audioDevices={audioDevices}
+        selectedDeviceId={selectedDeviceId}
+        onSelectAudioDevice={(deviceId) => {
+          setSelectedDeviceId(deviceId);
+          void voiceRef.current?.initMicrophone(deviceId || undefined);
+        }}
+        onReportProblemSubmitted={() => pushNotice('info', 'Problem report submitted. Thank you.')}
+        onReportAbuseSubmitted={(targetName, reason) => {
+          clientRef.current?.sendReportAbuse(targetName, reason);
+        }}
+        onSettingsSaved={() => pushNotice('info', 'Meeting settings saved.')}
+      />
+
+      {/* Notices */}
+      {notices.length > 0 && (
+        <div className="no-print fixed top-14 left-1/2 -translate-x-1/2 z-50 space-y-1.5 w-full max-w-md px-4 pointer-events-none">
+          {notices.map((n) => (
+            <div
+              key={n.id}
+              className="pointer-events-auto rounded-xl glass-menu px-3.5 py-2 text-xs font-medium text-slate-900 flex items-center justify-between gap-2"
+            >
+              <span>{n.message}</span>
+              <button
+                type="button"
+                onClick={() => setNotices((prev) => prev.filter((x) => x.id !== n.id))}
+                className="text-slate-600 hover:text-slate-950 transition"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Ended / Kicked Overlay */}
+      {(kickedReason || room.status === 'ENDED') && (
+        <div className="fixed inset-0 z-50 bg-slate-950/20 backdrop-blur-md flex items-center justify-center p-6">
+          <div className="max-w-sm w-full rounded-2xl glass-panel p-6 text-center space-y-4">
+            <h2 className="text-base font-semibold text-slate-900">
+              {kickedReason ? 'Disconnected' : 'Meeting ended'}
+            </h2>
+            <p className="text-xs text-slate-600">
+              {kickedReason || 'Session finalized. Download the updated files below.'}
+            </p>
+
+            {!kickedReason && (
+              <div className="grid grid-cols-2 gap-2.5">
+                <a
+                  href={getExportDocxUrl(room.code, token, supabaseToken)}
+                  download
+                  className="py-2 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
+                >
+                  <Download className="h-3.5 w-3.5" /> .docx
+                </a>
+                <a
+                  href={getExportPptxUrl(room.code, token, supabaseToken)}
+                  download
+                  className="py-2 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
+                >
+                  <Download className="h-3.5 w-3.5" /> .pptx
+                </a>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onLeaveRoom}
+              className="w-full py-2 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
+            >
+              Back to meetings
+            </button>
+          </div>
+        </div>
+      )}
+
+      <AddPeopleDialog
+        open={addOthersOpen}
+        onOpenChange={setAddOthersOpen}
+        roomCode={room.code}
+        meetingTitle={room.title}
+        meetingUrl={`${window.location.origin}/room/${encodeURIComponent(room.code)}`}
+        hostEmail={
+          self.email ||
+          room.participants.find((p) => p.role === 'HOST')?.email ||
+          ''
+        }
+      />
+    </div>
+  );
+}

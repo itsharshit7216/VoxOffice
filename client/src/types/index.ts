@@ -1,0 +1,234 @@
+export type Role = 'HOST' | 'CO_HOST' | 'PRESENTER' | 'EDITOR' | 'VIEWER';
+
+export type WorkspaceTab = 'slides' | 'doc';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  defaultMicDeviceId?: string;
+  joinMuted?: boolean;
+  pushToTalk?: boolean;
+  createdAt: number;
+}
+
+export interface RoomPolicies {
+  waitingRoomEnabled: boolean;
+  isLocked: boolean;
+  allowSelfUnmute: boolean;
+  docLocked: boolean;
+  slidesLocked: boolean;
+  lockFreeRoam: boolean;
+  priorityAudioDucking: boolean;
+  allowParticipantTools?: boolean;
+  toolsPermissionOverrides?: Record<string, boolean>;
+  durationHours?: 1 | 2 | 3 | null;
+  scheduledEndAt?: number | null;
+}
+
+export interface PresenterState {
+  presenterId: string;
+  activeWorkspace: WorkspaceTab;
+  activeSlideIndex: number;
+  syncVersion: number;
+}
+
+export interface Participant {
+  id: string;
+  authUserId: string;
+  roomId: string;
+  email: string;
+  name: string;
+  color: string;
+  role: Role;
+  canSpeak: boolean;
+  forceMuted: boolean;
+  isMuted: boolean;
+  isSpeaking: boolean;
+  audioLevel: number;
+  handRaised: boolean;
+  handRaisedAt: number | null;
+  canEditDoc: boolean;
+  canEditSlide: boolean;
+  online: boolean;
+  joinedAt: number;
+}
+
+export interface WaitingUser {
+  id: string;
+  authUserId: string;
+  email: string;
+  name: string;
+  requestedAt: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: Role;
+  content: string;
+  isDecision: boolean;
+  createdAt: number;
+}
+
+export interface AuditEntry {
+  id: string;
+  roomId: string;
+  actorName: string;
+  action: string;
+  details: string;
+  createdAt: number;
+}
+
+export interface SlideElement {
+  id: string;
+  type: 'heading' | 'text' | 'rect' | 'circle' | 'callout' | 'line' | 'image' | 'table';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text?: string;
+  rows?: string[][];
+  fontSize?: number;
+  fontWeight?: 'normal' | 'bold';
+  textAlign?: 'left' | 'center' | 'right';
+  color?: string;
+  bgColor?: string;
+  borderColor?: string;
+  src?: string;
+  zIndex: number;
+}
+
+export interface SlideData {
+  id: string;
+  title: string;
+  background: string;
+  notes: string;
+  elements: SlideElement[];
+}
+
+export interface RoomSnapshot {
+  id: string;
+  code: string;
+  title: string;
+  agenda: string;
+  hasPasscode: boolean;
+  hostId: string;
+  hostAuthUserId: string;
+  status: 'ACTIVE' | 'ENDED';
+  createdAt: number;
+  endedAt: number | null;
+  policies: RoomPolicies;
+  presenter: PresenterState;
+  participants: Participant[];
+  waitingRoom: WaitingUser[];
+  chat: ChatMessage[];
+  auditLogs: AuditEntry[];
+}
+
+export interface ActiveRoomListing {
+  id: string;
+  code: string;
+  title: string;
+  agenda: string;
+  hasPasscode: boolean;
+  waitingRoomEnabled: boolean;
+  isLocked: boolean;
+  hostAuthUserId: string;
+  createdAt: number;
+  participantCount: number;
+}
+
+export interface SystemTelemetry {
+  provider?: string;
+  projectRef?: string;
+  supabaseConnected?: boolean;
+  supabaseLatencyMs?: number;
+  redisConfigured?: boolean;
+  redisConnected?: boolean;
+  redisMode?: 'redis' | 'memory-fallback' | 'reconnecting';
+  redisLatencyMs?: number | null;
+  nodeVersion: string;
+  uptimeSec: number;
+  activeMemoryRooms: number;
+  connectedWebSockets: number;
+  usersCount: number;
+  activeRoomsCount: number;
+  totalRoomsCount: number;
+  dbSizeKb?: number;
+}
+
+export interface HostPreset {
+  id: string;
+  authUserId: string;
+  name: string;
+  initialWorkspace: WorkspaceTab;
+  policies: RoomPolicies;
+  createdAt: number;
+}
+
+export interface WorkspaceFileEntry {
+  roomId: string;
+  code: string;
+  title: string;
+  status: 'ACTIVE' | 'ENDED';
+  isHost: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MeetingHistoryEntry {
+  roomId: string;
+  code: string;
+  title: string;
+  agenda: string;
+  status: 'ACTIVE' | 'ENDED';
+  isHost: boolean;
+  createdAt: number;
+  endedAt: number | null;
+  participantCount: number;
+  decisions: ChatMessage[];
+  auditLogs: AuditEntry[];
+}
+
+export interface LaserCursor {
+  userId: string;
+  name: string;
+  color: string;
+  slideIndex: number;
+  x: number;
+  y: number;
+  active: boolean;
+  updatedAt: number;
+}
+
+export interface ToastNotice {
+  id: string;
+  level: 'info' | 'warning' | 'error';
+  message: string;
+}
+
+export interface MeetingReaction {
+  id: string;
+  userId: string;
+  userName: string;
+  emoji: string;
+  createdAt: number;
+}
+
+export interface CaptionEntry {
+  id: string;
+  userId: string;
+  userName: string;
+  text: string;
+  sourceLang: string;
+  translatedText?: string;
+  targetLang?: string;
+  createdAt: number;
+}
+
+export type StageViewLayout = 'auto' | 'tiled' | 'spotlight' | 'sidebar';
+
+export type StageBackgroundEffect = 'default' | 'aurora' | 'mist' | 'deep';

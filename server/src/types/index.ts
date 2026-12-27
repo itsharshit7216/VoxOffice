@@ -1,0 +1,155 @@
+export type Role = 'HOST' | 'CO_HOST' | 'PRESENTER' | 'EDITOR' | 'VIEWER';
+
+export type WorkspaceTab = 'slides' | 'doc';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  createdAt: number;
+}
+
+export interface AuthTokenPayload {
+  userId: string;
+  email: string;
+  name: string;
+  iat?: number;
+  exp?: number;
+}
+
+export interface RoomPolicies {
+  waitingRoomEnabled: boolean;
+  isLocked: boolean;
+  allowSelfUnmute: boolean;
+  docLocked: boolean;
+  slidesLocked: boolean;
+  lockFreeRoam: boolean;
+  priorityAudioDucking: boolean;
+  allowParticipantTools?: boolean;
+  toolsPermissionOverrides?: Record<string, boolean>;
+  durationHours?: 1 | 2 | 3 | null;
+  scheduledEndAt?: number | null;
+}
+
+export interface PresenterState {
+  presenterId: string;
+  activeWorkspace: WorkspaceTab;
+  activeSlideIndex: number;
+  syncVersion: number;
+}
+
+export interface Participant {
+  id: string;
+  authUserId: string;
+  roomId: string;
+  email: string;
+  name: string;
+  color: string;
+  role: Role;
+  canSpeak: boolean;
+  forceMuted: boolean;
+  isMuted: boolean;
+  isSpeaking: boolean;
+  audioLevel: number;
+  handRaised: boolean;
+  handRaisedAt: number | null;
+  canEditDoc: boolean;
+  canEditSlide: boolean;
+  online: boolean;
+  joinedAt: number;
+}
+
+export interface WaitingUser {
+  id: string;
+  authUserId: string;
+  email: string;
+  name: string;
+  requestedAt: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: Role;
+  content: string;
+  isDecision: boolean;
+  createdAt: number;
+}
+
+export interface AuditEntry {
+  id: string;
+  roomId: string;
+  actorName: string;
+  action: string;
+  details: string;
+  createdAt: number;
+}
+
+export interface SlideElement {
+  id: string;
+  type: 'heading' | 'text' | 'rect' | 'circle' | 'callout' | 'line' | 'image' | 'table';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text?: string;
+  rows?: string[][];
+  fontSize?: number;
+  fontWeight?: 'normal' | 'bold';
+  textAlign?: 'left' | 'center' | 'right';
+  color?: string;
+  bgColor?: string;
+  borderColor?: string;
+  src?: string;
+  zIndex: number;
+}
+
+export interface SlideData {
+  id: string;
+  title: string;
+  background: string;
+  notes: string;
+  elements: SlideElement[];
+}
+
+export interface RoomSnapshot {
+  id: string;
+  code: string;
+  title: string;
+  agenda: string;
+  hasPasscode: boolean;
+  hostId: string;
+  hostAuthUserId: string;
+  status: 'ACTIVE' | 'ENDED';
+  createdAt: number;
+  endedAt: number | null;
+  policies: RoomPolicies;
+  presenter: PresenterState;
+  participants: Participant[];
+  waitingRoom: WaitingUser[];
+  chat: ChatMessage[];
+  auditLogs: AuditEntry[];
+}
+
+export interface HostPreset {
+  id: string;
+  authUserId: string;
+  name: string;
+  initialWorkspace: WorkspaceTab;
+  policies: RoomPolicies;
+  createdAt: number;
+}
+
+export interface SessionTokenPayload {
+  roomId: string;
+  roomCode: string;
+  userId: string;
+  authUserId: string;
+  email: string;
+  name: string;
+  waiting?: boolean;
+  iat?: number;
+  exp?: number;
+}

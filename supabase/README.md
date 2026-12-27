@@ -1,0 +1,4 @@
+-- Reference SQL snapshot for VoxBoard Supabase schema (applied via MCP migrations:
+-- init_voxboard_schema & room_secrets_separation)
+-- Project: nibtlgsvarnajahxyjuh (eu-west-1)
+-- See Supabase Dashboard > Database > Migrations for full applied DDL.

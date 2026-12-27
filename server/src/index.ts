@@ -1,0 +1,39 @@
+import './config/env.js';
+import http from 'node:http';
+import { env } from './config/env.js';
+import { initRedis, shutdownRedis } from './config/redis.js';
+import { getProjectRefFromUrl } from './config/supabase.js';
+import { createApp } from './app.js';
+import { flushAllRoomsOnShutdown } from './services/room.service.js';
+import { attachWebSocketServer } from './ws/wsServer.js';
+
+initRedis();
+
+const app = createApp();
+const server = http.createServer(app);
+attachWebSocketServer(server);
+
+server.listen(env.PORT, () => {
+  console.log(
+    `[VoxBoard Server] Listening on http://localhost:${env.PORT} (Supabase: ${getProjectRefFromUrl()})`
+  );
+});
+
+let shuttingDown = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[VoxBoard Server] Received ${signal}, flushing active rooms & shutting down...`);
+  try {
+    await Promise.all([flushAllRoomsOnShutdown(), shutdownRedis()]);
+  } catch {
+    // ignore shutdown errors
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5_000).unref();
+}
+
+process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
