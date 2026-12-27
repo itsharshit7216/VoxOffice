@@ -48,7 +48,7 @@ voxboard/
 │       ├── services/             # Room/Yjs runtime, Redis cache/locks, Office (.docx/.pptx) export/import
 │       ├── ws/                   # WebSocket upgrade handler with payload & rate limits
 │       ├── types/
-│       ├── app.ts
+│       ├── createApp.ts
 │       └── index.ts
 └── supabase/                     # Schema notes
 ```

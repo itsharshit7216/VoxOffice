@@ -56,7 +56,7 @@ export async function registerUser(
     return { needsEmailConfirmation: true, user: null };
   }
 
-  const user = await fetchCurrentUser();
+  const user = await fetchCurrentUserStrict(data.session.access_token);
   return { needsEmailConfirmation: false, user };
 }
 
@@ -69,19 +69,54 @@ export async function resendConfirmationEmail(email: string): Promise<void> {
 }
 
 export async function loginUser(email: string, password: string): Promise<AuthUser> {
-  const { error } = await supabase.auth.signInWithPassword({
+  const { data, error } = await supabase.auth.signInWithPassword({
     email: email.trim().toLowerCase(),
     password,
   });
   if (error) throw new Error(error.message);
 
-  const user = await fetchCurrentUser();
-  if (!user) throw new Error('Unable to load user profile.');
-  return user;
+  return fetchCurrentUserStrict(data.session?.access_token);
 }
 
 export async function signOutUser(): Promise<void> {
   await supabase.auth.signOut();
+}
+
+async function fetchCurrentUserStrict(directToken?: string): Promise<AuthUser> {
+  const token = directToken || (await getSupabaseAccessToken());
+  if (!token) {
+    throw new Error('Authentication session token missing after sign in.');
+  }
+
+  const res = await fetch('/api/auth/me', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: string };
+          detail = parsed.error || text;
+        } catch {
+          detail = text;
+        }
+      }
+    } catch {
+      // ignore body read error
+    }
+    throw new Error(
+      detail
+        ? `Unable to load user profile (HTTP ${res.status}): ${detail.slice(0, 180)}`
+        : `Unable to load user profile (HTTP ${res.status}).`
+    );
+  }
+  const data = (await res.json()) as { user?: AuthUser };
+  if (!data.user) {
+    throw new Error('Server returned an empty user profile response.');
+  }
+  return data.user;
 }
 
 export async function fetchCurrentUser(): Promise<AuthUser | null> {

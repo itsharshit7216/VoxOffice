@@ -3,7 +3,7 @@ import http from 'node:http';
 import { env } from './config/env.js';
 import { initRedis, shutdownRedis } from './config/redis.js';
 import { getProjectRefFromUrl } from './config/supabase.js';
-import { createApp } from './app.js';
+import { createApp } from './createApp.js';
 import { flushAllRoomsOnShutdown } from './services/room.service.js';
 import { attachWebSocketServer } from './ws/wsServer.js';
 
