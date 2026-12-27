@@ -13,11 +13,13 @@ const app = createApp();
 const server = http.createServer(app);
 attachWebSocketServer(server);
 
-server.listen(env.PORT, () => {
-  console.log(
-    `[VoxBoard Server] Listening on http://localhost:${env.PORT} (Supabase: ${getProjectRefFromUrl()})`
-  );
-});
+if (!process.env.VERCEL) {
+  server.listen(env.PORT, () => {
+    console.log(
+      `[VoxBoard Server] Listening on http://localhost:${env.PORT} (Supabase: ${getProjectRefFromUrl()})`
+    );
+  });
+}
 
 let shuttingDown = false;
 async function gracefulShutdown(signal: string): Promise<void> {
@@ -29,11 +31,17 @@ async function gracefulShutdown(signal: string): Promise<void> {
   } catch {
     // ignore shutdown errors
   }
-  server.close(() => {
+  if (server.listening) {
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5_000).unref();
+  } else {
     process.exit(0);
-  });
-  setTimeout(() => process.exit(0), 5_000).unref();
+  }
 }
 
 process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+
+export default server;

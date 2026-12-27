@@ -71,9 +71,9 @@ export const env = {
 
 if (!env.SUPABASE_URL || !env.SUPABASE_PUBLISHABLE_KEY) {
   throw new Error(
-    `Missing SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY in root .env (expected at ${path.resolve(
+    `Missing SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY (configure in root .env at ${path.resolve(
       ROOT_DIR,
       '.env'
-    )})`
+    )} or Vercel Project Environment Variables)`
   );
 }

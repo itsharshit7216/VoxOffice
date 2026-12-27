@@ -33,10 +33,14 @@ export function describeMicrophoneError(err: unknown): MicErrorDetail {
   const suffix = rawMessage ? ` (${name}: ${rawMessage})` : ` (${name})`;
 
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+    const appOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'this app';
     return {
       code: name,
       message:
-        `Microphone permission was denied${suffix}. Click Allow in your browser address bar, check Windows Privacy → Microphone access, or open http://localhost:4000 in standalone Chrome/Edge if using an IDE preview tab.`,
+        `Microphone permission was denied${suffix}. Click Allow in your browser address bar, check Windows Privacy → Microphone access, or open ${appOrigin} in standalone Chrome/Edge if using an IDE preview tab.`,
       isPermissionDenied: true,
     };
   }
@@ -66,9 +70,13 @@ export function describeMicrophoneError(err: unknown): MicErrorDetail {
   }
 
   if (name === 'NotSupportedError') {
+    const appOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'this app';
     return {
       code: name,
-      message: `Microphone capture is not supported in this embedded browser view${suffix}. Open http://localhost:4000 in standalone Chrome or Edge to enable your microphone.`,
+      message: `Microphone capture is not supported in this embedded browser view${suffix}. Open ${appOrigin} in standalone Chrome or Edge to enable your microphone.`,
       isPermissionDenied: false,
     };
   }
