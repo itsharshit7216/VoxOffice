@@ -46,9 +46,11 @@ export async function registerUser(
   email: string,
   password: string
 ): Promise<{ needsEmailConfirmation: boolean; user: AuthUser | null }> {
+  const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
   const { data, error } = await supabase.auth.signUp({
     email: email.trim().toLowerCase(),
     password,
+    options: origin ? { emailRedirectTo: origin } : undefined,
   });
   if (error) throw new Error(error.message);
 
@@ -61,11 +63,65 @@ export async function registerUser(
 }
 
 export async function resendConfirmationEmail(email: string): Promise<void> {
+  const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
   const { error } = await supabase.auth.resend({
     type: 'signup',
     email: email.trim().toLowerCase(),
+    options: origin ? { emailRedirectTo: origin } : undefined,
   });
   if (error) throw new Error(error.message);
+}
+
+export async function verifySignupOtp(email: string, token: string): Promise<AuthUser> {
+  const { data, error } = await supabase.auth.verifyOtp({
+    email: email.trim().toLowerCase(),
+    token: token.trim(),
+    type: 'email',
+  });
+  if (error) throw new Error(error.message);
+
+  return fetchCurrentUserStrict(data.session?.access_token);
+}
+
+export async function sendPasswordResetEmail(email: string): Promise<void> {
+  const redirectTo =
+    typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    email.trim().toLowerCase(),
+    redirectTo ? { redirectTo } : undefined
+  );
+  if (error) throw new Error(error.message);
+}
+
+export async function verifyRecoveryOtp(email: string, token: string): Promise<void> {
+  const { error } = await supabase.auth.verifyOtp({
+    email: email.trim().toLowerCase(),
+    token: token.trim(),
+    type: 'recovery',
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function verifyTokenHashLink(
+  tokenHash: string,
+  type: 'email' | 'recovery' | 'invite' | 'email_change' | 'signup' | 'magiclink'
+): Promise<{ isRecovery: boolean; user: AuthUser | null }> {
+  const { data, error } = await supabase.auth.verifyOtp({
+    token_hash: tokenHash,
+    type,
+  });
+  if (error) throw new Error(error.message);
+  if (type === 'recovery') {
+    return { isRecovery: true, user: null };
+  }
+  const user = await fetchCurrentUserStrict(data.session?.access_token);
+  return { isRecovery: false, user };
+}
+
+export async function updateUserPassword(newPassword: string): Promise<AuthUser> {
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  if (error) throw new Error(error.message);
+  return fetchCurrentUserStrict();
 }
 
 export async function loginUser(email: string, password: string): Promise<AuthUser> {

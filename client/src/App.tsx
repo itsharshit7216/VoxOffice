@@ -576,9 +576,23 @@ function AuthenticatedShell({
   );
 }
 
+function detectInitialRecoveryMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname;
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  if (path === '/reset-password' && (hash.includes('access_token=') || search.includes('code='))) {
+    return true;
+  }
+  return hash.includes('type=recovery') || search.includes('type=recovery');
+}
+
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [passwordRecovery, setPasswordRecovery] = useState<boolean>(() =>
+    detectInitialRecoveryMode()
+  );
 
   useEffect(() => {
     const syncUser = async () => {
@@ -604,9 +618,13 @@ export default function App() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event) => {
-      if (event === 'SIGNED_OUT') {
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecovery(true);
+        void syncUser();
+      } else if (event === 'SIGNED_OUT') {
         setUser(null);
-      } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        setPasswordRecovery(false);
+      } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
         void syncUser();
       }
     });
@@ -617,6 +635,7 @@ export default function App() {
   const handleSignOut = () => {
     void signOutUser();
     sessionStorage.clear();
+    setPasswordRecovery(false);
     setUser(null);
   };
 
@@ -632,10 +651,88 @@ export default function App() {
 
   return (
     <BrowserRouter>
-      {!user ? (
+      {!user || passwordRecovery ? (
         <Routes>
-          <Route path="/login" element={<AuthPage onAuthenticated={setUser} />} />
-          <Route path="*" element={<AuthPage onAuthenticated={setUser} />} />
+          <Route
+            path="/login"
+            element={
+              <AuthPage
+                initialMode="login"
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+              />
+            }
+          />
+          <Route
+            path="/signup"
+            element={
+              <AuthPage
+                initialMode="register"
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+              />
+            }
+          />
+          <Route
+            path="/verify-email"
+            element={
+              <AuthPage
+                initialMode="verify-signup"
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+              />
+            }
+          />
+          <Route
+            path="/forgot-password"
+            element={
+              <AuthPage
+                initialMode="forgot-password"
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+              />
+            }
+          />
+          <Route
+            path="/reset-password"
+            element={
+              <AuthPage
+                initialMode="reset-password"
+                hasRecoverySession={passwordRecovery || Boolean(user)}
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+                onRecoveryComplete={(nextUser) => {
+                  setPasswordRecovery(false);
+                  setUser(nextUser);
+                }}
+              />
+            }
+          />
+          <Route
+            path="/auth/confirm"
+            element={
+              <AuthPage
+                initialMode="confirm-link"
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+              />
+            }
+          />
+          <Route
+            path="*"
+            element={
+              <AuthPage
+                initialMode={passwordRecovery ? 'reset-password' : 'login'}
+                hasRecoverySession={passwordRecovery || Boolean(user)}
+                onAuthenticated={setUser}
+                onRecoveryModeChange={setPasswordRecovery}
+                onRecoveryComplete={(nextUser) => {
+                  setPasswordRecovery(false);
+                  setUser(nextUser);
+                }}
+              />
+            }
+          />
         </Routes>
       ) : (
         <AuthenticatedShell
