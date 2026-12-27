@@ -10,8 +10,7 @@ import { healthRouter } from './routes/health.routes.js';
 import { roomsRouter } from './routes/rooms.routes.js';
 import { workspaceRouter } from './routes/workspace.routes.js';
 
-export function createApp(): express.Express {
-  const app = express();
+export function configureApp(app: express.Express): express.Express {
   app.set('trust proxy', 1);
   app.use(cors());
   app.use(express.json({ limit: env.MAX_JSON_BODY_LIMIT }));
@@ -67,4 +66,8 @@ export function createApp(): express.Express {
   });
 
   return app;
+}
+
+export function createApp(): express.Express {
+  return configureApp(express());
 }

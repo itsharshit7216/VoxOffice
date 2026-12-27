@@ -1,15 +1,17 @@
 import './config/env.js';
 import http from 'node:http';
+import express from 'express';
 import { env } from './config/env.js';
 import { initRedis, shutdownRedis } from './config/redis.js';
 import { getProjectRefFromUrl } from './config/supabase.js';
-import { createApp } from './createApp.js';
+import { configureApp } from './createApp.js';
 import { flushAllRoomsOnShutdown } from './services/room.service.js';
 import { attachWebSocketServer } from './ws/wsServer.js';
 
 initRedis();
 
-const app = createApp();
+const app = express();
+configureApp(app);
 const server = http.createServer(app);
 attachWebSocketServer(server);
 
