@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+
+echo "[pre-commit] Running secret scan on staged files..."
+node scripts/secret-scan.mjs --staged
+
+echo "[pre-commit] Building client & server and running all tests..."
+# Provide safe dummy build vars only if .env is absent in a fresh checkout
+VITE_SUPABASE_URL="${VITE_SUPABASE_URL:-https://example-test.supabase.co}" \
+VITE_SUPABASE_PUBLISHABLE_KEY="${VITE_SUPABASE_PUBLISHABLE_KEY:-sb_publishable_ci_test_placeholder}" \
+npm run verify
+
+echo "[pre-commit] All checks passed. Proceeding with commit."

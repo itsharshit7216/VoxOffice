@@ -11,6 +11,12 @@
     "dev": "concurrently -n API,WEB -c cyan,magenta \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
     "build": "npm --prefix client install --include=dev && npm --prefix client run build && npm --prefix server install --include=dev && npm --prefix server run build",
     "build:fast": "npm --prefix client run build && npm --prefix server run build",
+    "test:server": "node --test server/tests/*.test.mjs",
+    "test:client": "node --test client/tests/*.test.mjs",
+    "test": "npm run test:server && npm run test:client",
+    "scan:secrets": "node scripts/secret-scan.mjs",
+    "verify": "npm run scan:secrets && npm run build:fast && npm test",
+    "prepare": "node -e \"try{require('child_process').execSync('git config core.hooksPath .githooks',{stdio:'ignore'})}catch{}\"",
     "start": "npm --prefix server run start"
   },
   "devDependencies": {

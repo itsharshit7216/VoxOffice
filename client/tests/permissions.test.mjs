@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const clientDir = path.resolve(__dirname, '..');
+const require = createRequire(path.join(clientDir, 'package.json'));
+const esbuild = require('esbuild');
+
+// Bundle pure TypeScript permission module in-memory (works on Node 20, 22, and 25 with zero extra deps)
+const bundled = await esbuild.build({
+  entryPoints: [path.join(clientDir, 'src/lib/permissions.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  write: false,
+});
+const code = bundled.outputFiles[0].text;
+const perms = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+
+const baseRoom = {
+  id: 'rm-1',
+  code: 'ABCD-2345',
+  title: 'Test',
+  agenda: '',
+  hasPasscode: false,
+  hostId: 'u-host',
+  hostAuthUserId: 'a-host',
+  status: 'ACTIVE',
+  createdAt: 1,
+  endedAt: null,
+  policies: {
+    waitingRoomEnabled: false,
+    isLocked: false,
+    allowSelfUnmute: true,
+    docLocked: false,
+    slidesLocked: false,
+    lockFreeRoam: false,
+    priorityAudioDucking: true,
+    allowParticipantTools: true,
+    toolsPermissionOverrides: {},
+  },
+  presenter: { presenterId: 'u-host', activeWorkspace: 'slides', activeSlideIndex: 0, syncVersion: 1 },
+  participants: [],
+  waitingRoom: [],
+  chat: [],
+  auditLogs: [],
+};
+
+const editor = {
+  id: 'u-ed',
+  authUserId: 'a-ed',
+  roomId: 'rm-1',
+  email: 'ed@example.com',
+  name: 'Ed',
+  color: '#059669',
+  role: 'EDITOR',
+  canSpeak: true,
+  forceMuted: false,
+  isMuted: true,
+  isSpeaking: false,
+  audioLevel: 0,
+  handRaised: false,
+  handRaisedAt: null,
+  canEditDoc: true,
+  canEditSlide: true,
+  online: true,
+  joinedAt: 1,
+};
+
+describe('client permission helpers', () => {
+  it('enforces room ended lock across all capabilities', () => {
+    const ended = { ...baseRoom, status: 'ENDED' };
+    assert.equal(perms.effectiveCanUseTools(ended, { ...editor, role: 'HOST' }), false);
+    assert.equal(perms.effectiveCanEditDoc(ended, editor), false);
+    assert.equal(perms.effectiveCanEditSlides(ended, editor), false);
+    assert.equal(perms.effectiveCanSpeak(ended, editor), false);
+  });
+
+  it('respects per-participant tools override and host overrides', () => {
+    const restricted = {
+      ...baseRoom,
+      policies: {
+        ...baseRoom.policies,
+        toolsPermissionOverrides: { 'a-ed': false },
+      },
+    };
+    assert.equal(perms.effectiveCanUseTools(restricted, editor), false);
+    assert.equal(perms.effectiveCanEditDoc(restricted, editor), false);
+    assert.equal(perms.effectiveCanEditSlides(restricted, editor), false);
+    assert.equal(perms.effectiveCanUseTools(restricted, { ...editor, role: 'HOST' }), true);
+  });
+
+  it('enforces force-mute and allowSelfUnmute policy', () => {
+    assert.equal(perms.effectiveCanSpeak(baseRoom, { ...editor, forceMuted: true }), false);
+    const mutedRoom = {
+      ...baseRoom,
+      policies: { ...baseRoom.policies, allowSelfUnmute: false },
+    };
+    assert.equal(perms.effectiveCanSpeak(mutedRoom, { ...editor, canSpeak: false }), false);
+    assert.equal(perms.effectiveCanSpeak(mutedRoom, { ...editor, role: 'CO_HOST', canSpeak: false }), true);
+  });
+});
