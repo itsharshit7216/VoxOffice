@@ -777,7 +777,7 @@ export async function createMeetingRoom(input: {
     online: false,
     joinedAt: now,
   };
-  await upsertParticipant(input.sb, host);
+  await upsertParticipant(input.sb, host, true);
 
   const runtime = (await getOrLoadRoomById(input.sb, roomId, input.memberToken))!;
   if (input.memberToken) {
@@ -958,7 +958,7 @@ async function addParticipantToRoom(
   room.participants.set(participant.id, participant);
   const sb = sbOverride ?? getPersistenceClient(room);
   if (sb) {
-    await upsertParticipant(sb, participant);
+    await upsertParticipant(sb, participant, true);
   }
   recordAudit(room, participant.name, 'JOINED_MEETING', `${role}`, authUserId, sb ?? undefined);
   broadcastRoomSnapshot(room);
@@ -1017,7 +1017,10 @@ export async function updatePreJoinDetails(input: {
     }
     if (cleanName !== actor.name) {
       actor.name = cleanName;
-      await upsertParticipant(input.sb, actor);
+      const writerSb = isHostOrCoHost(actor.role)
+        ? input.sb
+        : getPersistenceClient(room) ?? input.sb;
+      await upsertParticipant(writerSb, actor);
     }
   }
 

@@ -33,7 +33,7 @@ function parseNonNegativeInt(raw: string | undefined, fallback: number): number 
 
 function parseAllowedOrigins(): string[] {
   const defaults = [
-    'https://voxoffice-luz7gjs38-itsharshit7216-9798s-projects.vercel.app',
+    'https://voxoffice-sable.vercel.app',
     'http://localhost:5173',
     'http://localhost:4000',
     'http://127.0.0.1:5173',

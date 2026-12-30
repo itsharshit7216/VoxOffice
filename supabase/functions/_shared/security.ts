@@ -1,10 +1,14 @@
 const DEFAULT_ALLOWED_ORIGINS = [
-  'https://voxoffice-luz7gjs38-itsharshit7216-9798s-projects.vercel.app',
+  'https://voxoffice-sable.vercel.app',
   'http://localhost:5173',
   'http://localhost:4000',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:4000',
 ];
+
+// Matches deployment-specific preview URLs strictly inside this Vercel project & team scope only
+const PROJECT_VERCEL_PREVIEW_RE =
+  /^https:\/\/voxoffice-[a-z0-9]+-itsharshit7216-9798s-projects\.vercel\.app$/i;
 
 function parseAllowedOrigins(): string[] {
   const raw = (Deno.env.get('ALLOWED_ORIGINS') ?? '').trim();
@@ -13,21 +17,25 @@ function parseAllowedOrigins(): string[] {
     .split(',')
     .map((o) => o.trim().replace(/\/+$/, ''))
     .filter(Boolean);
-  return parsed.length > 0 ? Array.from(new Set([...parsed, ...DEFAULT_ALLOWED_ORIGINS])) : DEFAULT_ALLOWED_ORIGINS;
+  return parsed.length > 0
+    ? Array.from(new Set([...parsed, ...DEFAULT_ALLOWED_ORIGINS]))
+    : DEFAULT_ALLOWED_ORIGINS;
 }
 
 export function isOriginAllowed(origin: string | null): boolean {
   if (!origin) return true; // non-browser / same-origin server call without Origin header
   const clean = origin.trim().replace(/\/+$/, '');
-  const allowed = parseAllowedOrigins();
-  return allowed.includes(clean);
+  if (parseAllowedOrigins().includes(clean)) return true;
+  if (PROJECT_VERCEL_PREVIEW_RE.test(clean)) return true;
+  return false;
 }
 
 export function buildCorsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get('origin');
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-room-token',
+    'Access-Control-Allow-Headers':
+      'authorization, x-client-info, apikey, content-type, x-room-token, x-region, x-supabase-api-version',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
     'X-Content-Type-Options': 'nosniff',
@@ -88,7 +96,6 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
 }
 
 export function extractClientIp(req: Request): string {
-  // Prefer platform-set headers at the Supabase edge gateway
   const cfIp = req.headers.get('cf-connecting-ip')?.trim();
   if (cfIp) return cfIp;
   const realIp = req.headers.get('x-real-ip')?.trim();

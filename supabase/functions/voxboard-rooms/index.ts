@@ -309,7 +309,7 @@ Deno.serve(async (req: Request) => {
       }
 
       // Create empty room_documents row (real-time server seeds initial blank Yjs doc on first load)
-      await admin.from('room_documents').upsert(
+      const { error: docErr } = await admin.from('room_documents').upsert(
         {
           room_id: roomId,
           doc_state_b64: '',
@@ -318,8 +318,12 @@ Deno.serve(async (req: Request) => {
         },
         { onConflict: 'room_id' }
       );
+      if (docErr) {
+        await admin.from('rooms').delete().eq('id', roomId);
+        throw docErr;
+      }
 
-      await admin.from('participants').insert({
+      const { error: hostErr } = await admin.from('participants').insert({
         id: hostId,
         room_id: roomId,
         user_id: userId,
@@ -333,8 +337,12 @@ Deno.serve(async (req: Request) => {
         can_edit_slide: true,
         joined_at: nowIso,
       });
+      if (hostErr) {
+        await admin.from('rooms').delete().eq('id', roomId);
+        throw hostErr;
+      }
 
-      await admin.from('audit_logs').insert({
+      const { error: audErr } = await admin.from('audit_logs').insert({
         id: `aud-${crypto.randomUUID().slice(0, 8)}`,
         room_id: roomId,
         actor_user_id: userId,
@@ -343,6 +351,9 @@ Deno.serve(async (req: Request) => {
         details: `Created (${code})`,
         created_at: nowIso,
       });
+      if (audErr) {
+        console.warn('[voxboard-rooms] audit_logs insert warning:', audErr.message);
+      }
 
       const { data: freshRoom } = await admin
         .from('rooms')
@@ -503,7 +514,7 @@ Deno.serve(async (req: Request) => {
       const color = COLLAB_COLORS[(currentCount ?? 0) % COLLAB_COLORS.length];
       const nowIso = new Date().toISOString();
 
-      await admin.from('participants').insert({
+      const { error: partErr } = await admin.from('participants').insert({
         id: participantId,
         room_id: roomId,
         user_id: userId,
@@ -517,8 +528,9 @@ Deno.serve(async (req: Request) => {
         can_edit_slide: isEditorCapable,
         joined_at: nowIso,
       });
+      if (partErr) throw partErr;
 
-      await admin.from('audit_logs').insert({
+      const { error: joinAudErr } = await admin.from('audit_logs').insert({
         id: `aud-${crypto.randomUUID().slice(0, 8)}`,
         room_id: roomId,
         actor_user_id: userId,
@@ -527,6 +539,9 @@ Deno.serve(async (req: Request) => {
         details: role,
         created_at: nowIso,
       });
+      if (joinAudErr) {
+        console.warn('[voxboard-rooms] join audit_logs insert warning:', joinAudErr.message);
+      }
 
       const token = await signHs256Jwt({
         roomId,
@@ -634,7 +649,13 @@ Deno.serve(async (req: Request) => {
         503
       );
     }
-    console.error('[voxboard-rooms] error:', err instanceof Error ? err.message : String(err));
+    const detail =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'object' && err !== null
+          ? JSON.stringify(err)
+          : String(err);
+    console.error('[voxboard-rooms] error:', detail);
     return jsonResponse(req, { error: 'Unable to process room request.' }, 500);
   }
 });

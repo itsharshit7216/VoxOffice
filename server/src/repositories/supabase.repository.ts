@@ -241,7 +241,11 @@ export async function updateRoomGovernance(
   if (error) console.error('[Supabase] updateRoomGovernance failed:', error.message);
 }
 
-export async function upsertParticipant(sb: SbClient, p: Participant): Promise<void> {
+export async function upsertParticipant(
+  sb: SbClient,
+  p: Participant,
+  throwOnError = false
+): Promise<void> {
   const { error } = await sb.from('participants').upsert(
     {
       id: p.id,
@@ -259,7 +263,10 @@ export async function upsertParticipant(sb: SbClient, p: Participant): Promise<v
     },
     { onConflict: 'id' }
   );
-  if (error) console.error('[Supabase] upsertParticipant failed:', error.message);
+  if (error) {
+    console.error('[Supabase] upsertParticipant failed:', error.message);
+    if (throwOnError) throw new Error(error.message);
+  }
 }
 
 export async function deleteParticipant(sb: SbClient, participantId: string): Promise<void> {

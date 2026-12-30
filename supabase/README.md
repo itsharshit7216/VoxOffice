@@ -16,3 +16,13 @@
 --    - audit_logs SELECT/INSERT: host/co-host only.
 --    - chat_messages INSERT: viewers cannot set is_decision = true.
 --    - storage.objects (room-exports) INSERT/UPDATE: host/co-host only.
+--
+-- Applied via Supabase MCP migration: grant_service_role_table_privileges
+-- Granted SELECT, INSERT, UPDATE, DELETE on all public VoxBoard tables to service_role
+-- (required for Edge Functions using SUPABASE_SECRET_KEYS), plus USAGE on public & private schemas.
+--
+-- Applied via Supabase MCP migration: fix_participants_host_insert_policy
+-- Allowed the designated room owner (rooms.host_user_id = auth.uid() AND
+-- rooms.host_participant_id = participants.id AND role = 'HOST') to insert their own HOST row
+-- (fixing silent 403 / "Session revoked." on Node servers running without SUPABASE_SECRET_KEY),
+-- while still blocking any user from inserting into another user's room or forging HOST/CO_HOST.
