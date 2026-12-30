@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Mic, Play, Plus, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { MicErrorBanner } from '@/components/meeting/MicErrorBanner';
 import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
-import { Skeleton } from '@/components/ui/skeleton';
+import { LoaderOne } from '@/components/ui/loader';
 import {
   createHostPreset,
   createMeetingRoom,
@@ -477,9 +477,13 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
                   type="button"
                   disabled={loadingPresets}
                   onClick={() => void loadPresets()}
-                  className="text-[11px] font-medium text-slate-600 hover:text-slate-950 flex items-center gap-1 transition"
+                  className="text-[11px] font-medium text-slate-600 hover:text-slate-950 flex items-center gap-1.5 transition"
                 >
-                  <RefreshCw className={`h-3 w-3 ${loadingPresets ? 'animate-spin' : ''}`} />
+                  {loadingPresets ? (
+                    <LoaderOne size="sm" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3 w-3" />
+                  )}
                   Refresh
                 </button>
               )}
@@ -499,22 +503,13 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
             )}
 
             {!presetsLoaded && loadingPresets ? (
-              <div className="divide-y divide-white/25" aria-busy="true" aria-label="Loading host presets">
-                {[0, 1, 2].map((idx) => (
-                  <div key={idx} className="p-4 flex items-center justify-between gap-4">
-                    <div className="space-y-2 flex-1 min-w-0">
-                      <Skeleton className="h-4 w-40" />
-                      <div className="flex gap-1.5">
-                        <Skeleton className="h-4 w-14" />
-                        <Skeleton className="h-4 w-20" />
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <Skeleton className="h-7 w-20 rounded-lg" />
-                      <Skeleton className="h-7 w-7 rounded-lg" />
-                    </div>
-                  </div>
-                ))}
+              <div
+                className="py-10 flex flex-col items-center justify-center gap-3 text-xs text-slate-600"
+                role="status"
+                aria-live="polite"
+              >
+                <LoaderOne aria-hidden="true" />
+                <span>Loading host presets...</span>
               </div>
             ) : presetsLoadError && presets.length === 0 ? (
               <EmptyState

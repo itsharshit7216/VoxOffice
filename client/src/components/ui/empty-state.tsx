@@ -1,10 +1,14 @@
 import type { LucideIcon } from 'lucide-react';
-import { Loader2 } from 'lucide-react';
 import { LoaderOne } from '@/components/ui/loader';
 import { cn } from '@/lib/utils';
 
 export function LoadingSpinner({ className }: { className?: string }) {
-  return <Loader2 aria-hidden="true" className={cn('h-4 w-4 animate-spin shrink-0', className)} />;
+  // Ignore icon-square h-/w-/size- classes so the 3-dot LoaderOne row is never squashed inside buttons
+  const filtered = className
+    ?.split(/\s+/)
+    .filter((token) => token && !/^(?:h|w|size)-/.test(token))
+    .join(' ');
+  return <LoaderOne size="sm" variant="current" aria-hidden="true" className={filtered} />;
 }
 
 interface LoadingCardProps {

@@ -7,7 +7,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { EmptyState } from '@/components/ui/empty-state';
-import { Skeleton } from '@/components/ui/skeleton';
+import { LoaderOne } from '@/components/ui/loader';
 import { type ContactSuggestion, fetchContacts } from '@/services/api';
 
 const RECENT_INVITEES_KEY = 'voxboard_recent_invitees';
@@ -314,16 +314,13 @@ export function AddPeopleDialog({
           )}
 
           {loadingContacts && filteredSuggestions.length === 0 && !showCustomAddRow ? (
-            <div className="px-5 py-2 space-y-2.5" aria-busy="true" aria-label="Loading contacts">
-              {[0, 1, 2].map((idx) => (
-                <div key={idx} className="flex items-center gap-3.5 py-1">
-                  <Skeleton className="h-9 w-9 rounded-full shrink-0" />
-                  <div className="flex-1 space-y-1.5">
-                    <Skeleton className="h-3.5 w-32" />
-                    <Skeleton className="h-3 w-44" />
-                  </div>
-                </div>
-              ))}
+            <div
+              className="px-5 py-7 flex flex-col items-center justify-center gap-2 text-xs text-slate-600"
+              role="status"
+              aria-live="polite"
+            >
+              <LoaderOne size="sm" aria-hidden="true" />
+              <span>Loading contacts...</span>
             </div>
           ) : filteredSuggestions.length === 0 && !showCustomAddRow ? (
             <EmptyState

@@ -78,7 +78,8 @@ describe('shared loading and empty-state UI components', () => {
     assert.equal((loaderHtml.match(/loader-one-dot/g) || []).length, 3);
 
     const spinnerHtml = harness.renderSpinner('h-5 w-5');
-    assert.match(spinnerHtml, /animate-spin/);
+    assert.match(spinnerHtml, /loader-one-dot-sm/);
+    assert.match(spinnerHtml, /bg-current/);
     assert.match(spinnerHtml, /aria-hidden="true"/);
 
     const cardHtml = harness.renderLoadingCard({

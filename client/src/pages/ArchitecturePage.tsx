@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
-import { Skeleton } from '@/components/ui/skeleton';
+import { LoaderOne } from '@/components/ui/loader';
 import { fetchSystemTelemetry } from '@/services/api';
 import { subscribeToSupabaseTables } from '@/services/supabase';
 import type { SystemTelemetry } from '@/types';
@@ -42,7 +42,11 @@ export function ArchitecturePage() {
           onClick={() => void load()}
           className="text-xs text-slate-600 hover:text-slate-950 font-medium flex items-center gap-1.5 transition"
         >
-          <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+          {loading ? (
+            <LoaderOne size="sm" aria-hidden="true" />
+          ) : (
+            <RefreshCw className="h-3 w-3" />
+          )}
           Refresh telemetry
         </button>
       </header>
@@ -68,7 +72,9 @@ export function ArchitecturePage() {
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Runtime</div>
             {!hasLoaded && loading ? (
-              <Skeleton className="mt-2 h-4 w-20" />
+              <div className="mt-2.5">
+                <LoaderOne size="sm" aria-hidden="true" />
+              </div>
             ) : (
               <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
                 {telemetry?.nodeVersion ?? (loadError ? 'Unavailable' : '—')}
@@ -78,7 +84,9 @@ export function ArchitecturePage() {
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Active rooms / WS</div>
             {!hasLoaded && loading ? (
-              <Skeleton className="mt-2 h-4 w-28" />
+              <div className="mt-2.5">
+                <LoaderOne size="sm" aria-hidden="true" />
+              </div>
             ) : (
               <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
                 {telemetry
@@ -92,7 +100,9 @@ export function ArchitecturePage() {
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Profiles / Rooms</div>
             {!hasLoaded && loading ? (
-              <Skeleton className="mt-2 h-4 w-28" />
+              <div className="mt-2.5">
+                <LoaderOne size="sm" aria-hidden="true" />
+              </div>
             ) : (
               <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
                 {telemetry
@@ -106,9 +116,8 @@ export function ArchitecturePage() {
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Database</div>
             {!hasLoaded && loading ? (
-              <div className="mt-2 space-y-1.5">
-                <Skeleton className="h-4 w-32" />
-                <Skeleton className="h-3 w-24" />
+              <div className="mt-2.5">
+                <LoaderOne size="sm" aria-hidden="true" />
               </div>
             ) : (
               <>

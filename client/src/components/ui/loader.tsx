@@ -3,11 +3,13 @@ import { cn } from '@/lib/utils';
 
 export interface LoaderOneProps extends React.HTMLAttributes<HTMLDivElement> {
   size?: 'sm' | 'md';
+  variant?: 'violet' | 'current';
   dotClassName?: string;
 }
 
 export function LoaderOne({
   size = 'md',
+  variant = 'violet',
   className,
   dotClassName,
   ...props
@@ -20,7 +22,7 @@ export function LoaderOne({
       role={isHidden ? undefined : 'status'}
       aria-label={isHidden ? undefined : 'Loading'}
       className={cn(
-        'inline-flex items-center justify-center',
+        'inline-flex items-center justify-center shrink-0',
         isSm ? 'gap-1' : 'gap-2 pb-2.5',
         className
       )}
@@ -30,7 +32,10 @@ export function LoaderOne({
         <span
           key={idx}
           className={cn(
-            'rounded-full border border-white/60 bg-gradient-to-b from-violet-400 to-[#7c5dfa] shadow-[0_2px_8px_rgba(124,93,250,0.35)]',
+            'rounded-full',
+            variant === 'current'
+              ? 'bg-current'
+              : 'border border-white/60 bg-gradient-to-b from-violet-400 to-[#7c5dfa] shadow-[0_2px_8px_rgba(124,93,250,0.35)]',
             isSm ? 'h-1.5 w-1.5 loader-one-dot-sm' : 'h-4 w-4 loader-one-dot',
             dotClassName
           )}
