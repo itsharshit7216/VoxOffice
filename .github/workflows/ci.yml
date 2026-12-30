@@ -1,4 +1,4 @@
-name: CI/CD
+name: CI
 
 on:
   push:
@@ -14,9 +14,10 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    name: Build, Secret Scan & Tests
+  verify:
+    name: Build & Test
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     env:
       VITE_SUPABASE_URL: https://example-test.supabase.co
       VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci_test_placeholder
@@ -26,6 +27,24 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if Edge Functions changed
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            DIFF=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD" -- supabase/functions/ 2>/dev/null || echo "supabase/functions/")
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            DIFF=$(git diff --name-only "${{ github.event.before }}..HEAD" -- supabase/functions/ 2>/dev/null || echo "supabase/functions/")
+          else
+            DIFF="supabase/functions/"
+          fi
+          if [ -n "$DIFF" ]; then
+            echo "edge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "edge=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -33,80 +52,26 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: |
-            package-lock.json
             client/package-lock.json
             server/package-lock.json
 
-      - name: Install dependencies (root, client, server)
+      - name: Install client & server dependencies
         run: |
-          npm ci --ignore-scripts
-          npm --prefix client ci
-          npm --prefix server ci
+          npm --prefix client ci --prefer-offline --no-audit --no-fund
+          npm --prefix server ci --prefer-offline --no-audit --no-fund
 
-      - name: Run secret leak scan
-        run: npm run scan:secrets
+      - name: Secret scan, build, and test suite
+        run: npm run verify
 
-      - name: Typecheck & build client and server
-        run: npm run build:fast
-
-      - name: Run server & client tests
-        run: npm test
-
-  edge-functions:
-    name: Supabase Edge Functions (Check & Test)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Deno 2
+      - name: Setup Deno 2 (Edge Functions changed)
+        if: steps.changes.outputs.edge == 'true'
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Typecheck Edge Functions
+      - name: Check & test Supabase Edge Functions
+        if: steps.changes.outputs.edge == 'true'
         working-directory: supabase/functions
         run: |
-          deno check --config deno.json voxboard-profile/index.ts
-          deno check --config deno.json voxboard-workspace/index.ts
-          deno check --config deno.json voxboard-rooms/index.ts
-
-      - name: Run Edge Function unit tests
-        working-directory: supabase/functions
-        run: deno test --config deno.json --allow-env tests/edge.test.ts
-
-  deploy-edge-functions:
-    name: Deploy Supabase Edge Functions
-    needs: [build-and-test, edge-functions]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    env:
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      SUPABASE_PROJECT_REF: nibtlgsvarnajahxyjuh
-    steps:
-      - name: Skip if SUPABASE_ACCESS_TOKEN is not configured
-        id: check-token
-        run: |
-          if [ -z "${SUPABASE_ACCESS_TOKEN:-}" ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "SUPABASE_ACCESS_TOKEN secret is not set — skipping automatic Edge Function deploy."
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout repository
-        if: steps.check-token.outputs.enabled == 'true'
-        uses: actions/checkout@v4
-
-      - name: Setup Supabase CLI
-        if: steps.check-token.outputs.enabled == 'true'
-        uses: supabase/setup-cli@v1
-        with:
-          version: latest
-
-      - name: Deploy Edge Functions
-        if: steps.check-token.outputs.enabled == 'true'
-        run: |
-          supabase functions deploy voxboard-profile --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
-          supabase functions deploy voxboard-workspace --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
-          supabase functions deploy voxboard-rooms --project-ref "$SUPABASE_PROJECT_REF" --no-verify-jwt
+          deno check --config deno.json voxboard-profile/index.ts voxboard-workspace/index.ts voxboard-rooms/index.ts
+          deno test --config deno.json --allow-env tests/edge.test.ts

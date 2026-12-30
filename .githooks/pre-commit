@@ -1,13 +1,24 @@
 #!/usr/bin/env sh
 set -eu
 
-echo "[pre-commit] Running secret scan on staged files..."
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+echo "[pre-commit] Scanning staged files for secrets..."
 node scripts/secret-scan.mjs --staged
 
-echo "[pre-commit] Building client & server and running all tests..."
-# Provide safe dummy build vars only if .env is absent in a fresh checkout
-VITE_SUPABASE_URL="${VITE_SUPABASE_URL:-https://example-test.supabase.co}" \
-VITE_SUPABASE_PUBLISHABLE_KEY="${VITE_SUPABASE_PUBLISHABLE_KEY:-sb_publishable_ci_test_placeholder}" \
-npm run verify
+if printf '%s\n' "$STAGED" | grep -qE '^(client/|tests/|scripts/|package\.json$)'; then
+  echo "[pre-commit] Typechecking client & running client tests..."
+  node client/node_modules/typescript/bin/tsc -p client/tsconfig.json --noEmit
+  node --test client/tests/*.test.mjs
+fi
 
-echo "[pre-commit] All checks passed. Proceeding with commit."
+if printf '%s\n' "$STAGED" | grep -qE '^(server/|tests/|scripts/|package\.json$)'; then
+  echo "[pre-commit] Building server & running security tests..."
+  npm --prefix server run build
+  node --test server/tests/*.test.mjs
+fi
+
+echo "[pre-commit] Fast checks passed. Proceeding with commit."
