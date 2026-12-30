@@ -138,38 +138,59 @@ export async function signOutUser(): Promise<void> {
   await supabase.auth.signOut();
 }
 
-async function fetchCurrentUserStrict(directToken?: string): Promise<AuthUser> {
+async function invokeEdgeFunction<T>(
+  functionName: 'voxboard-profile' | 'voxboard-workspace' | 'voxboard-rooms',
+  body: Record<string, unknown>,
+  directToken?: string
+): Promise<T> {
   const token = directToken || (await getSupabaseAccessToken());
   if (!token) {
-    throw new Error('Authentication session token missing after sign in.');
+    throw new Error('Authentication session token missing.');
   }
 
-  const res = await fetch('/api/auth/me', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) {
-    let detail = '';
-    try {
-      const text = await res.text();
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as { error?: string };
-          detail = parsed.error || text;
-        } catch {
-          detail = text;
+  const call = (accessToken: string) =>
+    supabase.functions.invoke<T>(functionName, {
+      body,
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+  let { data, error } = await call(token);
+  if (error && !directToken) {
+    const status = (error as { context?: Response }).context?.status;
+    if (status === 401) {
+      const { data: refreshed } = await supabase.auth.refreshSession();
+      const fresh = refreshed.session?.access_token;
+      if (fresh) {
+        ({ data, error } = await call(fresh));
+      }
+    }
+  }
+
+  if (error) {
+    const ctx = (error as { context?: Response }).context;
+    if (ctx && typeof ctx.json === 'function') {
+      try {
+        const parsed = (await ctx.json()) as { error?: string };
+        if (parsed?.error) throw new Error(parsed.error);
+      } catch (inner) {
+        if (inner instanceof Error && inner.message && inner.message !== error.message) {
+          throw inner;
         }
       }
-    } catch {
-      // ignore body read error
     }
-    throw new Error(
-      detail
-        ? `Unable to load user profile (HTTP ${res.status}): ${detail.slice(0, 180)}`
-        : `Unable to load user profile (HTTP ${res.status}).`
-    );
+    throw new Error(error.message || `Edge Function ${functionName} failed.`);
   }
-  const data = (await res.json()) as { user?: AuthUser };
-  if (!data.user) {
+
+  return data as T;
+}
+
+async function fetchCurrentUserStrict(directToken?: string): Promise<AuthUser> {
+  const data = await invokeEdgeFunction<{ user?: AuthUser }>(
+    'voxboard-profile',
+    { action: 'get' },
+    directToken
+  );
+  if (!data?.user) {
     throw new Error('Server returned an empty user profile response.');
   }
   return data.user;
@@ -181,10 +202,14 @@ export async function fetchCurrentUser(): Promise<AuthUser | null> {
     return null;
   }
 
-  const res = await authFetch('/api/auth/me');
-  if (!res.ok) return null;
-  const data = (await res.json()) as { user: AuthUser };
-  return data.user;
+  try {
+    const data = await invokeEdgeFunction<{ user: AuthUser }>('voxboard-profile', {
+      action: 'get',
+    });
+    return data.user ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function updateProfilePreferences(prefs: {
@@ -193,13 +218,10 @@ export async function updateProfilePreferences(prefs: {
   joinMuted?: boolean;
   pushToTalk?: boolean;
 }): Promise<AuthUser> {
-  const res = await authFetch('/api/auth/profile', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(prefs),
+  const data = await invokeEdgeFunction<{ user: AuthUser }>('voxboard-profile', {
+    action: 'update',
+    ...prefs,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to save preferences');
   return data.user;
 }
 
@@ -217,17 +239,22 @@ export interface ContactSuggestion {
 }
 
 export async function fetchContacts(): Promise<ContactSuggestion[]> {
-  const res = await authFetch('/api/contacts');
-  if (!res.ok) return [];
-  const data = (await res.json()) as { contacts?: ContactSuggestion[] };
-  return data.contacts ?? [];
+  try {
+    const data = await invokeEdgeFunction<{ contacts?: ContactSuggestion[] }>(
+      'voxboard-workspace',
+      { action: 'contacts' }
+    );
+    return data.contacts ?? [];
+  } catch {
+    return [];
+  }
 }
 
 export async function listActiveRooms(): Promise<ActiveRoomListing[]> {
-  const res = await authFetch('/api/rooms');
-  if (!res.ok) throw new Error('Failed to load rooms');
-  const data = (await res.json()) as { rooms: ActiveRoomListing[] };
-  return data.rooms;
+  const data = await invokeEdgeFunction<{ rooms: ActiveRoomListing[] }>('voxboard-rooms', {
+    action: 'list',
+  });
+  return data.rooms ?? [];
 }
 
 export async function createMeetingRoom(input: {
@@ -239,14 +266,10 @@ export async function createMeetingRoom(input: {
   initialWorkspace?: WorkspaceTab;
   policies?: Partial<RoomPolicies>;
 }): Promise<{ token: string; participantId: string; room: RoomSnapshot }> {
-  const res = await authFetch('/api/rooms', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to create room');
-  return data;
+  return invokeEdgeFunction<{ token: string; participantId: string; room: RoomSnapshot }>(
+    'voxboard-rooms',
+    { action: 'create', ...input }
+  );
 }
 
 export async function joinMeetingRoom(input: {
@@ -262,26 +285,39 @@ export async function joinMeetingRoom(input: {
       roomMeta: { code: string; title: string; agenda: string };
     }
 > {
-  const res = await authFetch(`/api/rooms/${encodeURIComponent(input.code.trim())}/join`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
+  return invokeEdgeFunction('voxboard-rooms', {
+    action: 'join',
+    code: input.code.trim(),
+    passcode: input.passcode,
+    requestedRole: input.requestedRole,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to join room');
-  return data;
 }
 
 export async function validateRoomSession(
   code: string,
   roomToken: string
 ): Promise<{ participantId: string; room: RoomSnapshot }> {
-  const res = await authFetch(`/api/rooms/${encodeURIComponent(code)}/session`, {
-    headers: { 'x-room-token': roomToken },
+  return invokeEdgeFunction('voxboard-rooms', {
+    action: 'session',
+    code,
+    roomToken,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Invalid room session');
-  return data;
+}
+
+export async function mintWsTicket(roomToken: string): Promise<string> {
+  const res = await authFetch('/api/rooms/ws-ticket', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-room-token': roomToken,
+    },
+    body: JSON.stringify({ roomToken }),
+  });
+  const data = (await res.json()) as { ticket?: string; error?: string };
+  if (!res.ok || !data.ticket) {
+    throw new Error(data.error || 'Failed to obtain WebSocket ticket');
+  }
+  return data.ticket;
 }
 
 export async function updateRoomPreJoin(
@@ -309,24 +345,25 @@ export async function updateRoomPreJoin(
 }
 
 export async function fetchWorkspaceFiles(): Promise<WorkspaceFileEntry[]> {
-  const res = await authFetch('/api/files');
-  if (!res.ok) throw new Error('Failed to load workspace files');
-  const data = (await res.json()) as { files: WorkspaceFileEntry[] };
-  return data.files;
+  const data = await invokeEdgeFunction<{ files: WorkspaceFileEntry[] }>('voxboard-workspace', {
+    action: 'files',
+  });
+  return data.files ?? [];
 }
 
 export async function fetchMeetingHistory(): Promise<MeetingHistoryEntry[]> {
-  const res = await authFetch('/api/history');
-  if (!res.ok) throw new Error('Failed to load meeting history');
-  const data = (await res.json()) as { history: MeetingHistoryEntry[] };
-  return data.history;
+  const data = await invokeEdgeFunction<{ history: MeetingHistoryEntry[] }>(
+    'voxboard-workspace',
+    { action: 'history' }
+  );
+  return data.history ?? [];
 }
 
 export async function fetchHostPresets(): Promise<HostPreset[]> {
-  const res = await authFetch('/api/presets');
-  if (!res.ok) throw new Error('Failed to load host presets');
-  const data = (await res.json()) as { presets: HostPreset[] };
-  return data.presets;
+  const data = await invokeEdgeFunction<{ presets: HostPreset[] }>('voxboard-workspace', {
+    action: 'presets_list',
+  });
+  return data.presets ?? [];
 }
 
 export async function createHostPreset(input: {
@@ -334,21 +371,18 @@ export async function createHostPreset(input: {
   initialWorkspace: WorkspaceTab;
   policies: RoomPolicies;
 }): Promise<HostPreset> {
-  const res = await authFetch('/api/presets', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
+  const data = await invokeEdgeFunction<{ preset: HostPreset }>('voxboard-workspace', {
+    action: 'presets_create',
+    ...input,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || 'Failed to save preset');
   return data.preset;
 }
 
 export async function deleteHostPreset(id: string): Promise<void> {
-  const res = await authFetch(`/api/presets/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
+  await invokeEdgeFunction<{ ok: boolean }>('voxboard-workspace', {
+    action: 'presets_delete',
+    id,
   });
-  if (!res.ok) throw new Error('Failed to delete preset');
 }
 
 export async function importDocxFile(
@@ -387,22 +421,51 @@ export async function importPptxFile(
   return data;
 }
 
-export function getExportDocxUrl(code: string, roomToken: string, accessToken?: string): string {
-  const base = `/api/rooms/${encodeURIComponent(code)}/export/docx?token=${encodeURIComponent(roomToken)}`;
-  return accessToken ? `${base}&authToken=${encodeURIComponent(accessToken)}` : base;
-}
+export async function downloadRoomExport(
+  code: string,
+  format: 'docx' | 'pptx',
+  roomToken?: string
+): Promise<void> {
+  const headers: Record<string, string> = {};
+  if (roomToken) headers['x-room-token'] = roomToken;
 
-export function getExportPptxUrl(code: string, roomToken: string, accessToken?: string): string {
-  const base = `/api/rooms/${encodeURIComponent(code)}/export/pptx?token=${encodeURIComponent(roomToken)}`;
-  return accessToken ? `${base}&authToken=${encodeURIComponent(accessToken)}` : base;
-}
+  const res = await authFetch(
+    `/api/rooms/${encodeURIComponent(code)}/export/${format}`,
+    { headers }
+  );
 
-export function getExportDocxWithAuthUrl(code: string, accessToken: string): string {
-  return `/api/rooms/${encodeURIComponent(code)}/export/docx?authToken=${encodeURIComponent(accessToken)}`;
-}
+  if (res.ok) {
+    const blob = await res.blob();
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = /filename="([^"]+)"/i.exec(disposition);
+    const filename = match?.[1] || `${code}.${format}`;
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    return;
+  }
 
-export function getExportPptxWithAuthUrl(code: string, accessToken: string): string {
-  return `/api/rooms/${encodeURIComponent(code)}/export/pptx?authToken=${encodeURIComponent(accessToken)}`;
+  // Fallback to short-lived signed Supabase Storage URL via Edge Function for archived meetings
+  const signed = await invokeEdgeFunction<{ url: string | null; available: boolean }>(
+    'voxboard-rooms',
+    { action: 'export_url', code, format }
+  );
+  if (signed?.url) {
+    const a = document.createElement('a');
+    a.href = signed.url;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+
+  throw new Error(`Unable to export .${format} file.`);
 }
 
 export async function translateSpeechText(input: {
@@ -410,21 +473,12 @@ export async function translateSpeechText(input: {
   sourceLang: string;
   targetLang: string;
 }): Promise<{ translatedText: string; fallback: boolean }> {
-  const res = await authFetch('/api/translate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  });
-  const data = (await res.json()) as {
+  const data = await invokeEdgeFunction<{
     translatedText?: string;
     fallback?: boolean;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.error || 'Translation unavailable');
-  }
+  }>('voxboard-workspace', { action: 'translate', ...input });
   return {
-    translatedText: data.translatedText || input.text,
-    fallback: Boolean(data.fallback),
+    translatedText: data?.translatedText || input.text,
+    fallback: Boolean(data?.fallback),
   };
 }

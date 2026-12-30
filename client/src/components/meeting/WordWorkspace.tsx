@@ -33,7 +33,7 @@ import {
   Underline as UnderlineIcon,
   Undo2,
 } from 'lucide-react';
-import { getExportDocxUrl, importDocxFile } from '@/services/api';
+import { downloadRoomExport, importDocxFile } from '@/services/api';
 import type { RoomRealtimeClient } from '@/services/roomClient';
 
 interface WordWorkspaceProps {
@@ -386,14 +386,14 @@ export function WordWorkspace({
               {importing ? 'Importing...' : 'Import .docx'}
             </button>
           )}
-          <a
-            href={getExportDocxUrl(roomCode, token, authToken)}
-            download
+          <button
+            type="button"
+            onClick={() => void downloadRoomExport(roomCode, 'docx', token)}
             className="px-2.5 py-1 rounded-md glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
           >
             <Download className="h-3.5 w-3.5 text-slate-600" />
             Export .docx
-          </a>
+          </button>
           <button
             type="button"
             onClick={() => window.print()}

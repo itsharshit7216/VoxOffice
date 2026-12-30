@@ -20,7 +20,7 @@ export function deriveNameFromEmail(email: string): string {
 }
 
 export async function verifySupabaseJwt(token: string): Promise<AuthTokenPayload | null> {
-  if (!token) return null;
+  if (!token || token.startsWith('sb_')) return null;
   try {
     const { data, error } = await supabasePublic.auth.getClaims(token);
     if (!error && data?.claims?.sub) {
@@ -57,11 +57,11 @@ export async function requireAuth(
   next: NextFunction
 ): Promise<void> {
   const header = req.headers.authorization || '';
-  const queryToken = typeof req.query.authToken === 'string' ? req.query.authToken : '';
-  const token = header.replace(/^Bearer\s+/i, '').trim() || queryToken;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  const token = match?.[1]?.trim() || '';
 
   if (!token) {
-    res.status(401).json({ error: 'Authentication required.' });
+    res.status(401).json({ error: 'Authentication required via Authorization header.' });
     return;
   }
 
@@ -77,13 +77,13 @@ export async function requireAuth(
   next();
 }
 
-export function signRoomSessionToken(payload: Record<string, unknown>): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '24h' });
+export function signRoomSessionToken(payload: Record<string, unknown>, expiresIn: '24h' | '1h' = '24h'): string {
+  return jwt.sign(payload, JWT_SECRET, { algorithm: 'HS256', expiresIn });
 }
 
 export function verifyRoomSessionToken<T>(token: string): T | null {
   try {
-    return jwt.verify(token, JWT_SECRET) as T;
+    return jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as T;
   } catch {
     return null;
   }

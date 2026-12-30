@@ -1,12 +1,14 @@
 import type http from 'node:http';
 import { WebSocketServer } from 'ws';
 import { env } from '../config/env.js';
+import { isOriginAllowed } from '../createApp.js';
 import { consumeDistributedRateLimit, extractClientIp } from '../middleware/rateLimit.js';
 import {
   handleActiveSocketConnection,
   handleWaitingSocketConnection,
   verifySessionToken,
 } from '../services/room.service.js';
+import { consumeWsTicket } from '../services/wsTicket.service.js';
 
 export function attachWebSocketServer(server: http.Server): WebSocketServer {
   const wss = new WebSocketServer({
@@ -18,6 +20,14 @@ export function attachWebSocketServer(server: http.Server): WebSocketServer {
     void (async () => {
       const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       if (url.pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
+
+      // Cross-Site WebSocket Hijacking (CSWSH) protection
+      const origin = req.headers.origin;
+      if (origin && !isOriginAllowed(origin, req.headers.host)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
       }
@@ -37,10 +47,18 @@ export function attachWebSocketServer(server: http.Server): WebSocketServer {
         return;
       }
 
-      const token = url.searchParams.get('token') || '';
-      const authToken = url.searchParams.get('authToken') || '';
-      const payload = verifySessionToken(token);
-      if (!payload) {
+      // Require single-use opaque short-lived ticket (no long-lived JWTs in WS URLs)
+      const ticket = url.searchParams.get('ticket') || '';
+      const record = await consumeWsTicket(ticket);
+      if (socket.destroyed) return;
+      if (!record) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const payload = verifySessionToken(record.roomToken);
+      if (!payload || payload.authUserId !== record.authUserId) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -48,9 +66,9 @@ export function attachWebSocketServer(server: http.Server): WebSocketServer {
 
       wss.handleUpgrade(req, socket, head, (ws) => {
         if (payload.waiting) {
-          void handleWaitingSocketConnection(ws, payload, authToken);
+          void handleWaitingSocketConnection(ws, payload, record.authToken);
         } else {
-          void handleActiveSocketConnection(ws, payload, authToken);
+          void handleActiveSocketConnection(ws, payload, record.authToken);
         }
       });
     })();

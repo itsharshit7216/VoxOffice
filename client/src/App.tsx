@@ -25,11 +25,12 @@ import { SystemPage } from '@/pages/SystemPage';
 import {
   fetchCurrentUser,
   joinMeetingRoom,
+  mintWsTicket,
   signOutUser,
   validateRoomSession,
 } from '@/services/api';
 import { saveAudioPreferences } from '@/services/audioPrefs';
-import { getSupabaseAccessToken, supabase } from '@/services/supabase';
+import { supabase } from '@/services/supabase';
 import type { AuthUser, RoomSnapshot } from '@/types';
 
 interface ActiveRoomSession {
@@ -156,34 +157,36 @@ function WaitingRoomScreen({
     let ws: WebSocket | null = null;
     let cancelled = false;
 
-    void getSupabaseAccessToken().then((authToken) => {
-      if (cancelled) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(
-        `${proto}//${window.location.host}/ws?token=${encodeURIComponent(
-          waiting.ticketToken
-        )}&authToken=${encodeURIComponent(authToken || '')}`
-      );
+    void mintWsTicket(waiting.ticketToken)
+      .then((ticket) => {
+        if (cancelled) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws?ticket=${encodeURIComponent(ticket)}`);
 
-      ws.onmessage = async (evt) => {
-        try {
-          const msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
-          if (msg.type === 'ADMITTED') {
-            const roomToken = String(msg.token);
-            const session = await validateRoomSession(waiting.roomCode, roomToken);
-            onAdmitted({
-              token: roomToken,
-              participantId: session.participantId,
-              room: session.room,
-            });
-          } else if (msg.type === 'DENIED') {
-            setDenied(String(msg.reason || 'Host declined entry.'));
+        ws.onmessage = async (evt) => {
+          try {
+            const msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
+            if (msg.type === 'ADMITTED') {
+              const roomToken = String(msg.token);
+              const session = await validateRoomSession(waiting.roomCode, roomToken);
+              onAdmitted({
+                token: roomToken,
+                participantId: session.participantId,
+                room: session.room,
+              });
+            } else if (msg.type === 'DENIED') {
+              setDenied(String(msg.reason || 'Host declined entry.'));
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
+        };
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDenied(err instanceof Error ? err.message : 'Unable to connect to waiting room.');
         }
-      };
-    });
+      });
 
     return () => {
       cancelled = true;

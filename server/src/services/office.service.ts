@@ -334,13 +334,98 @@ function appendHtmlInlineToXmlText(xmlText: Y.XmlText, innerHtml: string): void 
   }
 }
 
+const MAX_ZIP_ENTRIES = 300;
+const MAX_ZIP_TOTAL_BYTES = 25 * 1024 * 1024;
+const MAX_ZIP_ENTRY_BYTES = 8 * 1024 * 1024;
+const ALLOWED_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+
+export function assertValidZipBuffer(buffer: Buffer): void {
+  if (!buffer || buffer.byteLength < 4) {
+    throw new Error('Uploaded file is empty or corrupted.');
+  }
+  const b0 = buffer[0];
+  const b1 = buffer[1];
+  const b2 = buffer[2];
+  const b3 = buffer[3];
+  const isLocalHeader = b0 === 0x50 && b1 === 0x4b && b2 === 0x03 && b3 === 0x04;
+  const isEmptyZip = b0 === 0x50 && b1 === 0x4b && b2 === 0x05 && b3 === 0x06;
+  const isSpannedZip = b0 === 0x50 && b1 === 0x4b && b2 === 0x07 && b3 === 0x08;
+  if (!isLocalHeader && !isEmptyZip && !isSpannedZip) {
+    throw new Error('Uploaded file is not a valid Office Open XML (.docx/.pptx) archive.');
+  }
+}
+
+async function safeLoadZip(buffer: Buffer): Promise<JSZip> {
+  assertValidZipBuffer(buffer);
+  const zip = await JSZip.loadAsync(buffer, { checkCRC32: true });
+  const names = Object.keys(zip.files);
+  if (names.length > MAX_ZIP_ENTRIES) {
+    throw new Error('Archive exceeds maximum allowed file count.');
+  }
+
+  let declaredTotal = 0;
+  for (const name of names) {
+    if (name.includes('..') || name.startsWith('/') || name.includes('\\')) {
+      throw new Error('Archive contains unsafe file paths.');
+    }
+    const entry = zip.files[name] as JSZip.JSZipObject & {
+      _data?: { uncompressedSize?: number; bitFlag?: number };
+    };
+    const meta = entry._data;
+    if (meta && typeof meta.bitFlag === 'number' && (meta.bitFlag & 0x1) !== 0) {
+      throw new Error('Encrypted Office archives are not allowed.');
+    }
+    if (meta && typeof meta.uncompressedSize === 'number' && meta.uncompressedSize > 0) {
+      if (meta.uncompressedSize > MAX_ZIP_ENTRY_BYTES) {
+        throw new Error('Archive contains a file that exceeds the uncompressed size limit.');
+      }
+      declaredTotal += meta.uncompressedSize;
+      if (declaredTotal > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error('Archive exceeds the maximum uncompressed size limit.');
+      }
+    }
+  }
+  return zip;
+}
+
+async function safeReadZipText(file: JSZip.JSZipObject, budget: { remaining: number }): Promise<string> {
+  const bytes = await file.async('uint8array');
+  if (bytes.byteLength > MAX_ZIP_ENTRY_BYTES || bytes.byteLength > budget.remaining) {
+    throw new Error('Archive exceeds the maximum uncompressed size limit.');
+  }
+  budget.remaining -= bytes.byteLength;
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+async function safeReadZipBase64(file: JSZip.JSZipObject, budget: { remaining: number }): Promise<string | null> {
+  const bytes = await file.async('uint8array');
+  if (bytes.byteLength > MAX_ZIP_ENTRY_BYTES || bytes.byteLength > budget.remaining) {
+    return null;
+  }
+  budget.remaining -= bytes.byteLength;
+  return Buffer.from(bytes).toString('base64');
+}
+
+function isSafeRasterDataUrl(src: string): boolean {
+  return src.length <= 2 * 1024 * 1024 && ALLOWED_IMAGE_DATA_URL_RE.test(src.trim());
+}
+
 export async function importDocxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ blocksCount: number }> {
+  // Validate archive integrity & zip-bomb bounds before invoking mammoth
+  await safeLoadZip(buffer);
   const { value: html } = await mammoth.convertToHtml(
     { buffer },
     {
       convertImage: mammoth.images.imgElement(async (image) => {
+        const mime = (image.contentType || '').toLowerCase();
+        if (!['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp'].includes(mime)) {
+          return { src: '' };
+        }
         const b64 = await image.read('base64');
-        return { src: `data:${image.contentType};base64,${b64}` };
+        if (b64.length > 2 * 1024 * 1024) {
+          return { src: '' };
+        }
+        return { src: `data:${mime};base64,${b64}` };
       }),
     }
   );
@@ -369,9 +454,10 @@ export async function importDocxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ b
       imgRegex.lastIndex = 0;
       let hadImage = false;
       while ((imgMatch = imgRegex.exec(inner)) !== null) {
+        if (!isSafeRasterDataUrl(imgMatch[1])) continue;
         hadImage = true;
         const imgEl = new Y.XmlElement('image');
-        imgEl.setAttribute('src', imgMatch[1]);
+        imgEl.setAttribute('src', imgMatch[1].trim());
         nodes.push(imgEl);
       }
       const textOnly = inner.replace(imgRegex, '').trim();
@@ -571,14 +657,14 @@ function asArray<T>(val: T | T[] | undefined): T[] {
   return Array.isArray(val) ? val : [val];
 }
 
-function mimeFromExt(filePath: string): string {
+function mimeFromExt(filePath: string): string | null {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.svg')) return 'image/svg+xml';
   if (lower.endsWith('.webp')) return 'image/webp';
-  return 'image/png';
+  // Explicitly reject active content formats such as .svg
+  return null;
 }
 
 function resolveRelPath(baseDir: string, target: string): string {
@@ -648,10 +734,12 @@ function extractTextFromParagraphNode(pNode: Record<string, unknown>): {
 }
 
 export async function importPptxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ slidesCount: number }> {
-  const zip = await JSZip.loadAsync(buffer);
+  const zip = await safeLoadZip(buffer);
+  const budget = { remaining: MAX_ZIP_TOTAL_BYTES };
   const parser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
+    processEntities: false,
   });
 
   let slideCx = 12192000;
@@ -662,14 +750,14 @@ export async function importPptxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ s
   const presRelsFile = zip.file('ppt/_rels/presentation.xml.rels');
 
   if (presFile) {
-    const presXml = parser.parse(await presFile.async('text')) as Record<string, unknown>;
+    const presXml = parser.parse(await safeReadZipText(presFile, budget)) as Record<string, unknown>;
     const pres = presXml['p:presentation'] as Record<string, unknown> | undefined;
     const sldSz = pres?.['p:sldSz'] as Record<string, unknown> | undefined;
     if (sldSz?.['@_cx']) slideCx = Number(sldSz['@_cx']) || slideCx;
     if (sldSz?.['@_cy']) slideCy = Number(sldSz['@_cy']) || slideCy;
 
     if (presRelsFile) {
-      const relsXml = parser.parse(await presRelsFile.async('text')) as Record<string, unknown>;
+      const relsXml = parser.parse(await safeReadZipText(presRelsFile, budget)) as Record<string, unknown>;
       const relRoot = relsXml['Relationships'] as Record<string, unknown> | undefined;
       const relMap = new Map<string, string>();
       for (const r of asArray(
@@ -713,7 +801,7 @@ export async function importPptxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ s
     const slideRels = new Map<string, string>();
     const relsFile = zip.file(slideRelPath);
     if (relsFile) {
-      const parsedRels = parser.parse(await relsFile.async('text')) as Record<string, unknown>;
+      const parsedRels = parser.parse(await safeReadZipText(relsFile, budget)) as Record<string, unknown>;
       const relRoot = parsedRels['Relationships'] as Record<string, unknown> | undefined;
       for (const r of asArray(
         relRoot?.['Relationship'] as Record<string, unknown> | Record<string, unknown>[]
@@ -722,7 +810,7 @@ export async function importPptxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ s
       }
     }
 
-    const parsed = parser.parse(await slideFile.async('text')) as Record<string, unknown>;
+    const parsed = parser.parse(await safeReadZipText(slideFile, budget)) as Record<string, unknown>;
     const pSld = parsed['p:sld'] as Record<string, unknown> | undefined;
     const cSld = pSld?.['p:cSld'] as Record<string, unknown> | undefined;
 
@@ -834,8 +922,10 @@ export async function importPptxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ s
         const mediaFile = zip.file(mediaPath);
         if (!mediaFile) continue;
 
-        const b64 = await mediaFile.async('base64');
         const mime = mimeFromExt(mediaPath);
+        if (!mime) continue;
+        const b64 = await safeReadZipBase64(mediaFile, budget);
+        if (!b64 || b64.length > 2 * 1024 * 1024) continue;
 
         const x = offX + Math.round(((Number(off?.['@_x'] ?? 0) || 0) / slideCx) * 1280);
         const y = offY + Math.round(((Number(off?.['@_y'] ?? 0) || 0) / slideCy) * 720);
@@ -916,7 +1006,7 @@ export async function importPptxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ s
         const notesPath = resolveRelPath('ppt/slides', target);
         const notesFile = zip.file(notesPath);
         if (notesFile) {
-          const nXml = parser.parse(await notesFile.async('text')) as Record<string, unknown>;
+          const nXml = parser.parse(await safeReadZipText(notesFile, budget)) as Record<string, unknown>;
           const notesRoot = nXml['p:notes'] as Record<string, unknown> | undefined;
           const nCsld = notesRoot?.['p:cSld'] as Record<string, unknown> | undefined;
           const nTree = nCsld?.['p:spTree'] as Record<string, unknown> | undefined;

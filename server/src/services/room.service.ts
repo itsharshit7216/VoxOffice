@@ -8,8 +8,15 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { env } from '../config/env.js';
 import { publishRoomEvent, setRoomEventHandler } from '../config/redis.js';
-import { signRoomSessionToken, verifyRoomSessionToken } from '../middleware/auth.js';
-import { consumeRateLimitSlot } from '../middleware/rateLimit.js';
+import {
+  signRoomSessionToken,
+  verifyRoomSessionToken,
+  verifySupabaseJwt,
+} from '../middleware/auth.js';
+import {
+  consumeDistributedRateLimit,
+  consumeRateLimitSlot,
+} from '../middleware/rateLimit.js';
 import {
   acquireDistributedLock,
   cacheDelete,
@@ -22,6 +29,7 @@ import {
   deleteParticipant,
   getRoomByCode,
   getRoomById,
+  getRoomPasscodeHash,
   insertAuditLog,
   insertChatMessage,
   insertRoom,
@@ -35,7 +43,6 @@ import {
   updateRoomGovernance,
   uploadRoomExportToStorage,
   upsertParticipant,
-  verifyRoomPasscode,
 } from '../repositories/supabase.repository.js';
 import { exportDocxBuffer, exportPptxBuffer } from './office.service.js';
 import { createUserSupabaseClient, supabaseAdmin } from '../config/supabase.js';
@@ -279,8 +286,43 @@ export function getLiveServerTelemetry(): {
   };
 }
 
+const PBKDF2_ITERATIONS = 120_000;
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a.toLowerCase(), 'utf8');
+  const bb = Buffer.from(b.toLowerCase(), 'utf8');
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
 function hashPasscode(passcode: string): string {
-  return crypto.createHash('sha256').update(passcode.trim()).digest('hex');
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.pbkdf2Sync(passcode.trim(), salt, PBKDF2_ITERATIONS, 32, 'sha256');
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${salt.toString('hex')}$${derived.toString('hex')}`;
+}
+
+function verifyPasscodeHash(passcode: string, storedHash: string): boolean {
+  if (!passcode || !storedHash) return false;
+  if (storedHash.startsWith('pbkdf2$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return false;
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const expectedHex = parts[3];
+    if (!Number.isFinite(iterations) || iterations < 10_000 || iterations > 500_000) {
+      return false;
+    }
+    const candidate = crypto
+      .pbkdf2Sync(passcode.trim(), Buffer.from(saltHex, 'hex'), iterations, 32, 'sha256')
+      .toString('hex');
+    return timingSafeHexEqual(candidate, expectedHex);
+  }
+  // Legacy unsalted SHA-256 fallback (constant-time comparison)
+  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+    const digest = crypto.createHash('sha256').update(passcode.trim()).digest('hex');
+    return timingSafeHexEqual(digest, storedHash);
+  }
+  return false;
 }
 
 function generateRoomCode(): string {
@@ -408,6 +450,10 @@ function wireRoomYDocs(room: RoomRuntime): void {
       if (connOrigin) {
         added.forEach((id) => connOrigin.docAwarenessIds.add(id));
         removed.forEach((id) => connOrigin.docAwarenessIds.delete(id));
+        const sender = room.participants.get(connOrigin.userId);
+        if (sender) {
+          sanitizeAwarenessUser(room.docAwareness, added.concat(updated), sender);
+        }
       }
       const enc = encoding.createEncoder();
       encoding.writeUint8(enc, CH_DOC_AWARENESS);
@@ -438,6 +484,10 @@ function wireRoomYDocs(room: RoomRuntime): void {
       if (connOrigin) {
         added.forEach((id) => connOrigin.slidesAwarenessIds.add(id));
         removed.forEach((id) => connOrigin.slidesAwarenessIds.delete(id));
+        const sender = room.participants.get(connOrigin.userId);
+        if (sender) {
+          sanitizeAwarenessUser(room.slidesAwareness, added.concat(updated), sender);
+        }
       }
       const enc = encoding.createEncoder();
       encoding.writeUint8(enc, CH_SLIDES_AWARENESS);
@@ -481,10 +531,13 @@ export async function getOrLoadRoomById(
 
   const docYdoc = new Y.Doc();
   const slidesYdoc = new Y.Doc();
-  if (snapshot) {
+  if (snapshot && (snapshot.docState.byteLength > 0 || snapshot.slidesState.byteLength > 0)) {
     if (snapshot.docState.byteLength > 0) Y.applyUpdate(docYdoc, snapshot.docState, 'db-load');
     if (snapshot.slidesState.byteLength > 0)
       Y.applyUpdate(slidesYdoc, snapshot.slidesState, 'db-load');
+  } else {
+    // Rooms created via Edge Function start with empty Yjs blobs; seed deterministically on first load
+    seedBlankWorkspace(docYdoc, slidesYdoc, row.title);
   }
 
   const participants = new Map<string, Participant>();
@@ -550,7 +603,11 @@ export async function getOrLoadRoomByCode(
   return getOrLoadRoomById(client, row.id, memberToken);
 }
 
-export function buildRoomSnapshot(room: RoomRuntime): RoomSnapshot {
+export function buildRoomSnapshot(
+  room: RoomRuntime,
+  viewer?: Participant | null
+): RoomSnapshot {
+  const isController = !viewer ? false : isHostOrCoHost(viewer.role);
   return {
     id: room.id,
     code: room.code,
@@ -564,16 +621,18 @@ export function buildRoomSnapshot(room: RoomRuntime): RoomSnapshot {
     endedAt: room.endedAt,
     policies: { ...room.policies },
     presenter: { ...room.presenter },
-    participants: Array.from(room.participants.values()),
-    waitingRoom: Array.from(room.waitingRoom.values()),
+    participants: Array.from(room.participants.values()).map((p) =>
+      isController || !viewer || p.id === viewer.id ? p : { ...p, email: '' }
+    ),
+    waitingRoom: isController ? Array.from(room.waitingRoom.values()) : [],
     chat: room.chat.slice(-120),
-    auditLogs: room.auditLogs.slice(0, 60),
+    auditLogs: isController ? room.auditLogs.slice(0, 60) : [],
   };
 }
 
 export function broadcastRoomSnapshot(room: RoomRuntime): void {
-  const snapshot = buildRoomSnapshot(room);
-  void cacheSetJson(roomSnapshotCacheKey(room.id), snapshot, 7200);
+  const fullSnapshot = buildRoomSnapshot(room, null);
+  void cacheSetJson(roomSnapshotCacheKey(room.id), fullSnapshot, 7200);
   void cacheSetJson(
     roomCodeCacheKey(room.code),
     { id: room.id, code: room.code, title: room.title, status: room.status },
@@ -581,6 +640,8 @@ export function broadcastRoomSnapshot(room: RoomRuntime): void {
   );
   for (const [uid, conn] of room.connections.entries()) {
     if (conn.ws.readyState === 1) {
+      const recipient = room.participants.get(uid) ?? null;
+      const snapshot = buildRoomSnapshot(room, recipient);
       conn.ws.send(JSON.stringify({ type: 'ROOM_SNAPSHOT', snapshot, selfId: uid }));
     }
   }
@@ -785,9 +846,23 @@ export async function joinMeetingRoom(input: {
     };
   }
   if (row.has_passcode) {
-    const valid = input.passcode
-      ? await verifyRoomPasscode(input.sb, row.id, hashPasscode(input.passcode))
-      : false;
+    if (!input.passcode?.trim()) {
+      return { status: 'ERROR', code: 401, error: 'Passcode required.' };
+    }
+    const attemptLimit = await consumeDistributedRateLimit(
+      `pass:${row.id}:${input.authUser.userId}`,
+      300_000,
+      5
+    );
+    if (!attemptLimit.allowed) {
+      return {
+        status: 'ERROR',
+        code: 429,
+        error: 'Too many passcode attempts. Please wait before trying again.',
+      };
+    }
+    const storedHash = await getRoomPasscodeHash(input.sb, row.id);
+    const valid = storedHash ? verifyPasscodeHash(input.passcode, storedHash) : false;
     if (!valid) {
       return { status: 'ERROR', code: 401, error: 'Invalid passcode.' };
     }
@@ -955,18 +1030,38 @@ export async function handleWaitingSocketConnection(
   payload: SessionTokenPayload,
   authToken = ''
 ): Promise<void> {
-  const sb = authToken ? createUserSupabaseClient(authToken) : null;
-  const room = await getOrLoadRoomById(sb, payload.roomId, authToken);
+  let verifiedAuthToken = '';
+  if (authToken) {
+    const verified = await verifySupabaseJwt(authToken);
+    if (verified && verified.userId === payload.authUserId) {
+      verifiedAuthToken = authToken;
+    }
+  }
+  const sb = verifiedAuthToken ? createUserSupabaseClient(verifiedAuthToken) : null;
+  const room = await getOrLoadRoomById(sb, payload.roomId, verifiedAuthToken);
   if (!room || room.status === 'ENDED') {
     sendJson(ws, { type: 'DENIED', reason: 'Meeting is unavailable or has ended.' });
     ws.close();
     return;
   }
-  const waitEntry = room.waitingRoom.get(payload.userId);
+  let waitEntry = room.waitingRoom.get(payload.userId);
   if (!waitEntry) {
-    sendJson(ws, { type: 'DENIED', reason: 'Waiting room request expired.' });
-    ws.close();
-    return;
+    // Allow signed waiting-room tickets issued by Supabase Edge Function `voxboard-rooms`
+    if (room.policies.waitingRoomEnabled && !room.policies.isLocked) {
+      waitEntry = {
+        id: payload.userId,
+        authUserId: payload.authUserId,
+        email: payload.email,
+        name: payload.name,
+        requestedAt: Date.now(),
+      };
+      room.waitingRoom.set(payload.userId, waitEntry);
+      broadcastRoomSnapshot(room);
+    } else {
+      sendJson(ws, { type: 'DENIED', reason: 'Waiting room request expired.' });
+      ws.close();
+      return;
+    }
   }
 
   room.waitingSockets.set(payload.userId, {
@@ -1044,13 +1139,49 @@ function containsYjsMutations(payloadAfterChannelByte: Uint8Array): boolean {
   return false;
 }
 
+const MAX_AWARENESS_BYTES = 16 * 1024;
+
+function exceedsYjsDocLimit(doc: Y.Doc, incomingUpdate: Uint8Array): boolean {
+  const currentBytes = Y.encodeStateAsUpdate(doc).byteLength;
+  return currentBytes + incomingUpdate.byteLength > env.MAX_YJS_DOC_BYTES;
+}
+
+function sanitizeAwarenessUser(
+  awareness: awarenessProtocol.Awareness,
+  addedOrUpdatedIds: number[],
+  actor: Participant
+): void {
+  for (const clientId of addedOrUpdatedIds) {
+    const state = awareness.states.get(clientId);
+    if (!state || typeof state !== 'object') continue;
+    const rawUser = (state as Record<string, unknown>).user;
+    if (rawUser && typeof rawUser === 'object') {
+      const u = rawUser as Record<string, unknown>;
+      if (u.userId !== actor.id || u.name !== actor.name || u.color !== actor.color) {
+        (state as Record<string, unknown>).user = {
+          userId: actor.id,
+          name: actor.name,
+          color: actor.color,
+        };
+      }
+    }
+  }
+}
+
 export async function handleActiveSocketConnection(
   ws: WebSocket,
   payload: SessionTokenPayload,
   authToken = ''
 ): Promise<void> {
-  const sb = authToken ? createUserSupabaseClient(authToken) : null;
-  const room = await getOrLoadRoomById(sb, payload.roomId, authToken);
+  let verifiedAuthToken = '';
+  if (authToken) {
+    const verified = await verifySupabaseJwt(authToken);
+    if (verified && verified.userId === payload.authUserId) {
+      verifiedAuthToken = authToken;
+    }
+  }
+  const sb = verifiedAuthToken ? createUserSupabaseClient(verifiedAuthToken) : null;
+  const room = await getOrLoadRoomById(sb, payload.roomId, verifiedAuthToken);
   if (!room) {
     sendJson(ws, { type: 'KICKED', reason: 'Meeting room no longer exists.' });
     ws.close();
@@ -1068,9 +1199,9 @@ export async function handleActiveSocketConnection(
     return;
   }
 
-  if (authToken) {
-    room.lastMemberToken = authToken;
-    room.memberTokens.set(participant.id, authToken);
+  if (verifiedAuthToken) {
+    room.lastMemberToken = verifiedAuthToken;
+    room.memberTokens.set(participant.id, verifiedAuthToken);
   }
 
   const oldConn = room.connections.get(participant.id);
@@ -1090,7 +1221,7 @@ export async function handleActiveSocketConnection(
 
   sendJson(ws, {
     type: 'ROOM_SNAPSHOT',
-    snapshot: buildRoomSnapshot(room),
+    snapshot: buildRoomSnapshot(room, participant),
     selfId: participant.id,
   });
   sendInitialSync(ws, room);
@@ -1106,6 +1237,7 @@ export async function handleActiveSocketConnection(
     const p = room.participants.get(participant.id);
     if (!p || room.status === 'ENDED') return;
 
+    // Fast synchronous burst limiter preserves Yjs binary frame order
     const msgRate = consumeRateLimitSlot(
       `ws-msg:${room.id}:${participant.id}`,
       5000,
@@ -1114,6 +1246,21 @@ export async function handleActiveSocketConnection(
     if (!msgRate.allowed) {
       return;
     }
+
+    // Secondary cross-instance distributed Redis rate limit check
+    void consumeDistributedRateLimit(
+      `ws-msg-dist:${room.id}:${participant.id}`,
+      10_000,
+      env.WS_MSG_BURST_MAX * 2
+    ).then((dist) => {
+      if (!dist.allowed && ws.readyState === 1) {
+        sendJson(ws, {
+          type: 'HOST_NOTICE',
+          level: 'warning',
+          message: 'Too many messages sent. Slow down briefly.',
+        });
+      }
+    });
 
     if (isBinary) {
       const buf =
@@ -1125,17 +1272,27 @@ export async function handleActiveSocketConnection(
       const payloadBytes = buf.subarray(1);
 
       if (channel === CH_DOC_SYNC) {
-        if (containsYjsMutations(payloadBytes) && !effectiveCanEditDoc(room, p)) {
-          sendJson(ws, {
-            type: 'HOST_NOTICE',
-            level: 'warning',
-            message: 'Document editing is locked.',
-          });
-          const revertEnc = encoding.createEncoder();
-          encoding.writeUint8(revertEnc, CH_DOC_SYNC);
-          syncProtocol.writeSyncStep2(revertEnc, room.docYdoc);
-          ws.send(encoding.toUint8Array(revertEnc));
-          return;
+        if (containsYjsMutations(payloadBytes)) {
+          if (!effectiveCanEditDoc(room, p)) {
+            sendJson(ws, {
+              type: 'HOST_NOTICE',
+              level: 'warning',
+              message: 'Document editing is locked.',
+            });
+            const revertEnc = encoding.createEncoder();
+            encoding.writeUint8(revertEnc, CH_DOC_SYNC);
+            syncProtocol.writeSyncStep2(revertEnc, room.docYdoc);
+            ws.send(encoding.toUint8Array(revertEnc));
+            return;
+          }
+          if (exceedsYjsDocLimit(room.docYdoc, payloadBytes)) {
+            sendJson(ws, {
+              type: 'HOST_NOTICE',
+              level: 'warning',
+              message: 'Document reached maximum allowed size.',
+            });
+            return;
+          }
         }
         const decoder = decoding.createDecoder(payloadBytes);
         const encoder = encoding.createEncoder();
@@ -1148,17 +1305,27 @@ export async function handleActiveSocketConnection(
       }
 
       if (channel === CH_SLIDES_SYNC) {
-        if (containsYjsMutations(payloadBytes) && !effectiveCanEditSlides(room, p)) {
-          sendJson(ws, {
-            type: 'HOST_NOTICE',
-            level: 'warning',
-            message: 'Slides editing is locked.',
-          });
-          const revertEnc = encoding.createEncoder();
-          encoding.writeUint8(revertEnc, CH_SLIDES_SYNC);
-          syncProtocol.writeSyncStep2(revertEnc, room.slidesYdoc);
-          ws.send(encoding.toUint8Array(revertEnc));
-          return;
+        if (containsYjsMutations(payloadBytes)) {
+          if (!effectiveCanEditSlides(room, p)) {
+            sendJson(ws, {
+              type: 'HOST_NOTICE',
+              level: 'warning',
+              message: 'Slides editing is locked.',
+            });
+            const revertEnc = encoding.createEncoder();
+            encoding.writeUint8(revertEnc, CH_SLIDES_SYNC);
+            syncProtocol.writeSyncStep2(revertEnc, room.slidesYdoc);
+            ws.send(encoding.toUint8Array(revertEnc));
+            return;
+          }
+          if (exceedsYjsDocLimit(room.slidesYdoc, payloadBytes)) {
+            sendJson(ws, {
+              type: 'HOST_NOTICE',
+              level: 'warning',
+              message: 'Slide deck reached maximum allowed size.',
+            });
+            return;
+          }
         }
         const decoder = decoding.createDecoder(payloadBytes);
         const encoder = encoding.createEncoder();
@@ -1171,6 +1338,7 @@ export async function handleActiveSocketConnection(
       }
 
       if (channel === CH_DOC_AWARENESS) {
+        if (payloadBytes.byteLength > MAX_AWARENESS_BYTES) return;
         const decoder = decoding.createDecoder(payloadBytes);
         awarenessProtocol.applyAwarenessUpdate(
           room.docAwareness,
@@ -1181,6 +1349,7 @@ export async function handleActiveSocketConnection(
       }
 
       if (channel === CH_SLIDES_AWARENESS) {
+        if (payloadBytes.byteLength > MAX_AWARENESS_BYTES) return;
         const decoder = decoding.createDecoder(payloadBytes);
         awarenessProtocol.applyAwarenessUpdate(
           room.slidesAwareness,
@@ -1246,11 +1415,19 @@ async function handleJsonClientMessage(
   const sb = getPersistenceClient(room, actor.id);
 
   if (type === 'REFRESH_SUPABASE_TOKEN') {
-    const tok = String(msg.accessToken ?? '');
-    if (tok) {
-      room.lastMemberToken = tok;
-      room.memberTokens.set(actor.id, tok);
+    const tok = String(msg.accessToken ?? '').trim();
+    if (!tok) return;
+    const verified = await verifySupabaseJwt(tok);
+    if (!verified || verified.userId !== actor.authUserId) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'error',
+        message: 'Rejected invalid session token refresh.',
+      });
+      return;
     }
+    room.lastMemberToken = tok;
+    room.memberTokens.set(actor.id, tok);
     return;
   }
 
@@ -1309,12 +1486,19 @@ async function handleJsonClientMessage(
 
   if (type === 'WEBRTC_SIGNAL') {
     const targetUserId = String(msg.targetUserId ?? '');
+    if (!targetUserId || targetUserId === actor.id) return;
+    const signal = msg.signal as Record<string, unknown> | undefined;
+    if (!signal || typeof signal !== 'object') return;
+    const sigType = String(signal.type ?? '');
+    if (!['offer', 'answer', 'ice'].includes(sigType)) return;
+    const serializedLen = JSON.stringify(signal).length;
+    if (serializedLen > 64 * 1024) return;
     const targetConn = room.connections.get(targetUserId);
     if (targetConn) {
       sendJson(targetConn.ws, {
         type: 'WEBRTC_SIGNAL',
         fromUserId: actor.id,
-        signal: msg.signal,
+        signal,
       });
     }
     return;
@@ -1450,6 +1634,18 @@ async function handleJsonClientMessage(
   }
 
   if (type === 'SCREEN_SHARE_STATE') {
+    const allowedToShare =
+      isHostOrCoHost(actor.role) ||
+      actor.role === 'PRESENTER' ||
+      (actor.role === 'EDITOR' && effectiveCanUseTools(room, actor));
+    if (!allowedToShare) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'You do not have permission to share your screen.',
+      });
+      return;
+    }
     const active = Boolean(msg.active);
     const payload = {
       type: 'SCREEN_SHARE_STATE',

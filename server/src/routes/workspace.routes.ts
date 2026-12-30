@@ -107,8 +107,10 @@ workspaceRouter.post('/translate', translateLimiter, requireAuth, async (req: Au
     targetLang?: unknown;
   };
   const cleanText = typeof text === 'string' ? text.trim().slice(0, 500) : '';
-  const src = String(sourceLang ?? 'en').split('-')[0].toLowerCase() || 'en';
-  const dst = String(targetLang ?? 'en').split('-')[0].toLowerCase() || 'en';
+  const srcRaw = String(sourceLang ?? 'en').split('-')[0].trim().toLowerCase();
+  const dstRaw = String(targetLang ?? 'en').split('-')[0].trim().toLowerCase();
+  const src = /^[a-z]{2,3}$/.test(srcRaw) ? srcRaw : 'en';
+  const dst = /^[a-z]{2,3}$/.test(dstRaw) ? dstRaw : 'en';
 
   if (!cleanText) {
     res.status(400).json({ error: 'Text is required.' });

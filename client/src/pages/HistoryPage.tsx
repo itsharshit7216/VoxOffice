@@ -11,12 +11,11 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import {
+  downloadRoomExport,
   fetchMeetingHistory,
   fetchWorkspaceFiles,
-  getExportDocxWithAuthUrl,
-  getExportPptxWithAuthUrl,
 } from '@/services/api';
-import { getSupabaseAccessToken, subscribeToSupabaseTables } from '@/services/supabase';
+import { subscribeToSupabaseTables } from '@/services/supabase';
 import type { MeetingHistoryEntry, WorkspaceFileEntry } from '@/types';
 
 interface UnifiedHistoryRow extends MeetingHistoryEntry {
@@ -26,7 +25,6 @@ interface UnifiedHistoryRow extends MeetingHistoryEntry {
 export function HistoryPage() {
   const [historyItems, setHistoryItems] = useState<MeetingHistoryEntry[]>([]);
   const [fileItems, setFileItems] = useState<WorkspaceFileEntry[]>([]);
-  const [accessToken, setAccessToken] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'ENDED'>('ALL');
   const [loading, setLoading] = useState(false);
@@ -34,14 +32,12 @@ export function HistoryPage() {
   const load = async () => {
     setLoading(true);
     try {
-      const [hist, files, tok] = await Promise.all([
+      const [hist, files] = await Promise.all([
         fetchMeetingHistory(),
         fetchWorkspaceFiles(),
-        getSupabaseAccessToken(),
       ]);
       setHistoryItems(hist);
       setFileItems(files);
-      setAccessToken(tok || '');
     } catch {
       // ignore background refresh error
     } finally {
@@ -190,25 +186,25 @@ export function HistoryPage() {
                         className="flex items-center gap-2 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <a
-                          href={getExportDocxWithAuthUrl(item.code, accessToken)}
-                          download
+                        <button
+                          type="button"
+                          onClick={() => void downloadRoomExport(item.code, 'docx')}
                           className="px-2.5 py-1.5 rounded-lg glass-btn-secondary text-xs text-slate-900 font-medium flex items-center gap-1.5 transition"
                         >
                           <FileText className="h-3.5 w-3.5 text-slate-600" />
                           .docx
                           <Download className="h-3 w-3 text-slate-600" />
-                        </a>
+                        </button>
 
-                        <a
-                          href={getExportPptxWithAuthUrl(item.code, accessToken)}
-                          download
+                        <button
+                          type="button"
+                          onClick={() => void downloadRoomExport(item.code, 'pptx')}
                           className="px-2.5 py-1.5 rounded-lg glass-btn-secondary text-xs text-slate-900 font-medium flex items-center gap-1.5 transition"
                         >
                           <Presentation className="h-3.5 w-3.5 text-slate-600" />
                           .pptx
                           <Download className="h-3 w-3 text-slate-600" />
-                        </a>
+                        </button>
 
                         {item.status === 'ACTIVE' && (
                           <Link

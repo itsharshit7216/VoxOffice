@@ -1,4 +1,18 @@
--- Reference SQL snapshot for VoxBoard Supabase schema (applied via MCP migrations:
--- init_voxboard_schema & room_secrets_separation)
--- Project: nibtlgsvarnajahxyjuh (eu-west-1)
--- See Supabase Dashboard > Database > Migrations for full applied DDL.
+-- Applied via Supabase MCP migration: harden_voxboard_security
+-- Reference record for repository sync:
+-- 1. Enabled RLS on private.room_secrets; revoked PUBLIC/anon/authenticated access.
+-- 2. Created private.rate_limits and private.ws_tickets (service_role only).
+-- 3. Added private.is_room_host(text) and private.can_edit_room_documents(text).
+-- 4. Revoked PUBLIC/anon/authenticated EXECUTE on public.set_room_passcode,
+--    public.verify_room_passcode, public.get_room_passcode_hash, and public.consume_rate_limit;
+--    granted EXECUTE strictly to service_role (Edge Functions & privileged backend).
+-- 5. Dropped unused legacy public.rooms.passcode_hash column.
+-- 6. Added private.guard_room_updates() trigger preventing non-host host_user_id takeover.
+-- 7. Tightened RLS policies:
+--    - rooms SELECT: members/host only (removed global active-room listing).
+--    - participants INSERT: host/co-host only and role <> 'HOST' (fixed privilege escalation).
+--    - participants UPDATE/DELETE: host/co-host protected from modifying/deleting HOST.
+--    - room_documents INSERT/UPDATE: active non-VIEWER members only.
+--    - audit_logs SELECT/INSERT: host/co-host only.
+--    - chat_messages INSERT: viewers cannot set is_decision = true.
+--    - storage.objects (room-exports) INSERT/UPDATE: host/co-host only.

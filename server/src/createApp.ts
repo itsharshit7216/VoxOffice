@@ -10,9 +10,58 @@ import { healthRouter } from './routes/health.routes.js';
 import { roomsRouter } from './routes/rooms.routes.js';
 import { workspaceRouter } from './routes/workspace.routes.js';
 
+export function isOriginAllowed(origin: string | undefined | null, hostHeader?: string): boolean {
+  if (!origin) return true; // Same-origin or non-browser client
+  const clean = origin.trim().replace(/\/+$/, '');
+  if (env.ALLOWED_ORIGINS.includes(clean)) return true;
+  // Always permit exact same-host origin when deployed behind a proxy/custom domain
+  if (hostHeader) {
+    try {
+      const originHost = new URL(clean).host.toLowerCase();
+      if (originHost === hostHeader.trim().toLowerCase()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function configureApp(app: express.Express): express.Express {
-  app.set('trust proxy', 1);
-  app.use(cors());
+  app.disable('x-powered-by');
+  app.set('trust proxy', env.TRUST_PROXY_HOPS);
+
+  // Strict HTTP security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=()');
+    next();
+  });
+
+  // Strict CORS allowlist (never wildcard '*')
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && !isOriginAllowed(origin, req.headers.host)) {
+      res.status(403).json({ error: 'Origin not allowed.' });
+      return;
+    }
+    cors({
+      origin: (reqOrigin, cb) => {
+        if (!reqOrigin || isOriginAllowed(reqOrigin, req.headers.host)) {
+          cb(null, true);
+        } else {
+          cb(null, false);
+        }
+      },
+      credentials: true,
+      methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Authorization', 'Content-Type', 'X-Room-Token', 'X-Supabase-Token'],
+      maxAge: 86_400,
+    })(req, res, next);
+  });
+
   app.use(express.json({ limit: env.MAX_JSON_BODY_LIMIT }));
 
   const apiRateLimiter = createRateLimiter({
@@ -36,7 +85,7 @@ export function configureApp(app: express.Express): express.Express {
     });
   }
 
-  // Handle Multer upload errors & oversized JSON bodies cleanly as JSON responses
+  // Handle Multer upload errors & oversized JSON bodies cleanly without leaking internals
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (!err) {
       next();
@@ -50,7 +99,7 @@ export function configureApp(app: express.Express): express.Express {
         });
         return;
       }
-      res.status(400).json({ error: err.message || 'Invalid file upload.' });
+      res.status(400).json({ error: 'Invalid file upload.' });
       return;
     }
     const bodyErr = err as { type?: string; status?: number; message?: string };
@@ -58,11 +107,15 @@ export function configureApp(app: express.Express): express.Express {
       res.status(413).json({ error: 'Request payload exceeds maximum allowed size.' });
       return;
     }
-    if (bodyErr.message) {
-      res.status(bodyErr.status || 400).json({ error: bodyErr.message });
+    if (bodyErr.status && bodyErr.status >= 400 && bodyErr.status < 500) {
+      res.status(bodyErr.status).json({ error: bodyErr.message || 'Invalid request.' });
       return;
     }
-    next(err);
+    if (env.NODE_ENV !== 'production') {
+      console.error('[VoxBoard Server] Unhandled error:', err);
+    }
+    res.status(500).json({ error: 'Internal server error.' });
+    void next;
   });
 
   return app;

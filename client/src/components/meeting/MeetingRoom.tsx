@@ -17,8 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  getExportDocxUrl,
-  getExportPptxUrl,
+  downloadRoomExport,
   translateSpeechText,
 } from '@/services/api';
 import { getAudioPreferences } from '@/services/audioPrefs';
@@ -1176,20 +1175,20 @@ export function MeetingRoom({
 
             {!kickedReason && (
               <div className="grid grid-cols-2 gap-2.5">
-                <a
-                  href={getExportDocxUrl(room.code, token, supabaseToken)}
-                  download
+                <button
+                  type="button"
+                  onClick={() => void downloadRoomExport(room.code, 'docx', token)}
                   className="py-2 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
                 >
                   <Download className="h-3.5 w-3.5" /> .docx
-                </a>
-                <a
-                  href={getExportPptxUrl(room.code, token, supabaseToken)}
-                  download
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void downloadRoomExport(room.code, 'pptx', token)}
                   className="py-2 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
                 >
                   <Download className="h-3.5 w-3.5" /> .pptx
-                </a>
+                </button>
               </div>
             )}
 

@@ -1,7 +1,7 @@
 import { type Request, Router } from 'express';
 import multer from 'multer';
 import { env } from '../config/env.js';
-import { createUserSupabaseClient, supabaseAdmin } from '../config/supabase.js';
+import { createUserSupabaseClient } from '../config/supabase.js';
 import {
   type AuthenticatedRequest,
   requireAuth,
@@ -12,14 +12,15 @@ import {
   downloadRoomExportFromStorage,
   isUserMemberOfRoom,
   listRecentActiveRooms,
-  type SbClient,
 } from '../repositories/supabase.repository.js';
 import {
+  assertValidZipBuffer,
   exportDocxBuffer,
   exportPptxBuffer,
   importDocxToYDoc,
   importPptxToYDoc,
 } from '../services/office.service.js';
+import { mintWsTicket } from '../services/wsTicket.service.js';
 import {
   broadcastRoomSnapshot,
   buildRoomSnapshot,
@@ -71,10 +72,31 @@ const heavyFileLimiter = createRateLimiter({
 
 roomsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const rooms = await listRecentActiveRooms(req.supabase!, 20);
+    const rooms = await listRecentActiveRooms(req.supabase!, req.authUser!.userId, 20);
     res.json({ rooms });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load rooms' });
+  }
+});
+
+// Mints a short-lived (60s), single-use opaque ticket for WebSocket upgrade so JWTs never appear in WS URLs.
+roomsRouter.post('/ws-ticket', roomWriteLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const roomToken = String(req.headers['x-room-token'] || req.body?.roomToken || '').trim();
+    const payload = verifySessionToken(roomToken);
+    if (!payload || payload.authUserId !== req.authUser!.userId) {
+      res.status(401).json({ error: 'Invalid room session token.' });
+      return;
+    }
+
+    const minted = await mintWsTicket({
+      roomToken,
+      authToken: req.supabaseAccessToken!,
+      authUserId: req.authUser!.userId,
+    });
+    res.json(minted);
+  } catch {
+    res.status(500).json({ error: 'Failed to issue WebSocket ticket.' });
   }
 });
 
@@ -110,7 +132,7 @@ roomsRouter.post('/', roomWriteLimiter, requireAuth, async (req: AuthenticatedRe
     res.status(201).json({
       token: created.token,
       participantId: created.host.id,
-      room: buildRoomSnapshot(created.room),
+      room: buildRoomSnapshot(created.room, created.host),
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create room' });
@@ -154,7 +176,7 @@ roomsRouter.post('/:code/join', roomWriteLimiter, requireAuth, async (req: Authe
       status: 'ACTIVE',
       token: result.token,
       participantId: result.participant.id,
-      room: buildRoomSnapshot(result.room),
+      room: buildRoomSnapshot(result.room, result.participant),
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to join room' });
@@ -189,7 +211,7 @@ roomsRouter.get('/:code/session', requireAuth, async (req: AuthenticatedRequest,
     }
     res.json({
       participantId: participant.id,
-      room: buildRoomSnapshot(room),
+      room: buildRoomSnapshot(room, participant),
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to validate session' });
@@ -221,7 +243,7 @@ roomsRouter.patch('/:code/prejoin', roomWriteLimiter, requireAuth, async (req: A
 
     res.json({
       participantId: result.participant.id,
-      room: buildRoomSnapshot(result.room),
+      room: buildRoomSnapshot(result.room, result.participant),
     });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update meeting setup' });
@@ -231,12 +253,19 @@ roomsRouter.patch('/:code/prejoin', roomWriteLimiter, requireAuth, async (req: A
 roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file'), async (req, res) => {
   try {
     const authHeader = req.headers.authorization || '';
-    const payload = verifySessionToken(authHeader.replace(/^Bearer\s+/i, ''));
+    const payload = verifySessionToken(authHeader.replace(/^Bearer\s+/i, '').trim());
     if (!payload || payload.waiting) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
-    const sbHeader = String(req.headers['x-supabase-token'] || '');
+    const sbHeader = String(req.headers['x-supabase-token'] || '').trim();
+    if (sbHeader) {
+      const sbUser = await verifySupabaseJwt(sbHeader);
+      if (!sbUser || sbUser.userId !== payload.authUserId) {
+        res.status(401).json({ error: 'Session identity mismatch.' });
+        return;
+      }
+    }
     const sb = sbHeader ? createUserSupabaseClient(sbHeader) : null;
     const room = await getOrLoadRoomByCode(sb, String(req.params.code), sbHeader);
     if (!room || room.id !== payload.roomId) {
@@ -252,6 +281,7 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
       res.status(400).json({ error: 'No .docx file uploaded.' });
       return;
     }
+    assertValidZipBuffer(req.file.buffer);
     const result = await importDocxToYDoc(req.file.buffer, room.docYdoc);
     await flushRoomYDocs(room, sb ?? undefined);
     recordAudit(
@@ -265,19 +295,26 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
     broadcastRoomSnapshot(room);
     res.json({ ok: true, ...result });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Import failed' });
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Import failed' });
   }
 });
 
 roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file'), async (req, res) => {
   try {
     const authHeader = req.headers.authorization || '';
-    const payload = verifySessionToken(authHeader.replace(/^Bearer\s+/i, ''));
+    const payload = verifySessionToken(authHeader.replace(/^Bearer\s+/i, '').trim());
     if (!payload || payload.waiting) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
-    const sbHeader = String(req.headers['x-supabase-token'] || '');
+    const sbHeader = String(req.headers['x-supabase-token'] || '').trim();
+    if (sbHeader) {
+      const sbUser = await verifySupabaseJwt(sbHeader);
+      if (!sbUser || sbUser.userId !== payload.authUserId) {
+        res.status(401).json({ error: 'Session identity mismatch.' });
+        return;
+      }
+    }
     const sb = sbHeader ? createUserSupabaseClient(sbHeader) : null;
     const room = await getOrLoadRoomByCode(sb, String(req.params.code), sbHeader);
     if (!room || room.id !== payload.roomId) {
@@ -293,6 +330,7 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
       res.status(400).json({ error: 'No .pptx file uploaded.' });
       return;
     }
+    assertValidZipBuffer(req.file.buffer);
     const result = await importPptxToYDoc(req.file.buffer, room.slidesYdoc);
     await flushRoomYDocs(room, sb ?? undefined);
     recordAudit(
@@ -306,38 +344,39 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
     broadcastRoomSnapshot(room);
     res.json({ ok: true, ...result });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Import failed' });
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Import failed' });
   }
 });
 
 async function authorizeRoomExport(req: Request, roomCode: string) {
+  // Strictly header-based auth (never accept tokens in URL query strings)
   const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, '').trim() || '';
-  const roomToken = String(req.query.token || bearer || '');
-  const authToken = String(req.query.authToken || req.headers['x-supabase-token'] || '');
+  const roomToken = String(req.headers['x-room-token'] || '').trim();
+  const authToken = String(req.headers['x-supabase-token'] || bearer || '').trim();
 
-  let sb: SbClient | null = authToken ? createUserSupabaseClient(authToken) : supabaseAdmin;
+  if (authToken) {
+    const authUser = await verifySupabaseJwt(authToken);
+    if (!authUser) {
+      return { error: 401 as const, room: null, sb: null };
+    }
+    const sb = createUserSupabaseClient(authToken);
 
-  if (roomToken) {
-    const payload = verifySessionToken(roomToken);
-    if (payload && !payload.waiting) {
-      const room = await getOrLoadRoomByCode(sb, roomCode, authToken);
-      if (room && room.id === payload.roomId) {
-        return { error: null, room, sb };
+    if (roomToken) {
+      const payload = verifySessionToken(roomToken);
+      if (payload && !payload.waiting && payload.authUserId === authUser.userId) {
+        const room = await getOrLoadRoomByCode(sb, roomCode, authToken);
+        if (room && room.id === payload.roomId) {
+          return { error: null, room, sb };
+        }
       }
     }
-  }
 
-  const candidateSbToken = authToken || bearer;
-  if (candidateSbToken) {
-    const authUser = await verifySupabaseJwt(candidateSbToken);
-    if (authUser) {
-      sb = createUserSupabaseClient(candidateSbToken);
-      const room = await getOrLoadRoomByCode(sb, roomCode, candidateSbToken);
-      if (!room) return { error: 404 as const, room: null, sb: null };
-      if (await isUserMemberOfRoom(sb, room.id, authUser.userId)) {
-        return { error: null, room, sb };
-      }
+    const room = await getOrLoadRoomByCode(sb, roomCode, authToken);
+    if (!room) return { error: 404 as const, room: null, sb: null };
+    if (await isUserMemberOfRoom(sb, room.id, authUser.userId)) {
+      return { error: null, room, sb };
     }
+    return { error: 403 as const, room: null, sb: null };
   }
 
   return { error: 401 as const, room: null, sb: null };

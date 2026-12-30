@@ -138,6 +138,19 @@ export async function verifyRoomPasscode(
   return Boolean(data);
 }
 
+export async function getRoomPasscodeHash(
+  sb: SbClient,
+  roomId: string
+): Promise<string | null> {
+  const { data, error } = await (sb as unknown as {
+    rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: unknown }>;
+  }).rpc('get_room_passcode_hash', {
+    p_room_id: roomId,
+  });
+  if (error || typeof data !== 'string' || !data) return null;
+  return data;
+}
+
 export async function getRoomByCode(sb: SbClient, code: string): Promise<DbRoomRow | null> {
   const { data, error } = await sb
     .from('rooms')
@@ -154,10 +167,23 @@ export async function getRoomById(sb: SbClient, id: string): Promise<DbRoomRow |
   return mapRoomRow(data);
 }
 
-export async function listRecentActiveRooms(sb: SbClient, limit = 20) {
+export async function listRecentActiveRooms(sb: SbClient, authUserId: string, limit = 20) {
+  const [{ data: myParts }, { data: hosted }] = await Promise.all([
+    sb.from('participants').select('room_id').eq('user_id', authUserId),
+    sb.from('rooms').select('id').eq('host_user_id', authUserId),
+  ]);
+  const roomIds = Array.from(
+    new Set([
+      ...(myParts ?? []).map((p) => p.room_id),
+      ...(hosted ?? []).map((r) => r.id),
+    ])
+  );
+  if (roomIds.length === 0) return [];
+
   const { data: rooms, error } = await sb
     .from('rooms')
     .select('*, participants(count)')
+    .in('id', roomIds)
     .eq('status', 'ACTIVE')
     .order('created_at', { ascending: false })
     .limit(limit);
@@ -642,9 +668,22 @@ export async function listContactsForUser(
   sb: SbClient,
   authUserId: string
 ): Promise<Array<{ email: string; name: string; color: string }>> {
+  const [{ data: myParts }, { data: hosted }] = await Promise.all([
+    sb.from('participants').select('room_id').eq('user_id', authUserId),
+    sb.from('rooms').select('id').eq('host_user_id', authUserId),
+  ]);
+  const roomIds = Array.from(
+    new Set([
+      ...(myParts ?? []).map((p) => p.room_id),
+      ...(hosted ?? []).map((r) => r.id),
+    ])
+  );
+  if (roomIds.length === 0) return [];
+
   const { data, error } = await sb
     .from('participants')
     .select('email, name, color, user_id, joined_at')
+    .in('room_id', roomIds)
     .neq('user_id', authUserId)
     .order('joined_at', { ascending: false })
     .limit(50);

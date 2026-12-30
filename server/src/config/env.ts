@@ -26,12 +26,56 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+function parseAllowedOrigins(): string[] {
+  const defaults = [
+    'https://voxoffice-luz7gjs38-itsharshit7216-9798s-projects.vercel.app',
+    'http://localhost:5173',
+    'http://localhost:4000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:4000',
+  ];
+  const raw = (process.env.ALLOWED_ORIGINS || '').trim();
+  const extra = raw
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  if (process.env.PUBLIC_APP_URL) {
+    extra.push(process.env.PUBLIC_APP_URL.trim().replace(/\/+$/, ''));
+  }
+  if (process.env.VERCEL_URL) {
+    extra.push(`https://${process.env.VERCEL_URL.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '')}`);
+  }
+  if (process.env.RENDER_EXTERNAL_URL) {
+    extra.push(process.env.RENDER_EXTERNAL_URL.trim().replace(/\/+$/, ''));
+  }
+
+  return Array.from(new Set([...defaults, ...extra]));
+}
+
 const DEFAULT_EMPTY_ROOM_TIMEOUT_MS = 30 * 60 * 1000;
+const voxboardSecret = (process.env.VOXBOARD_SECRET || '').trim();
+
+if (!voxboardSecret || voxboardSecret.length < 24) {
+  throw new Error(
+    `Missing or weak VOXBOARD_SECRET (must be at least 24 characters). Configure it in ${path.resolve(
+      ROOT_DIR,
+      '.env'
+    )} or your deployment environment variables.`
+  );
+}
 
 export const env = {
   PORT: Number(process.env.PORT || 4000),
-  VOXBOARD_SECRET:
-    process.env.VOXBOARD_SECRET || 'voxboard-dev-enterprise-secret-2026',
+  NODE_ENV: (process.env.NODE_ENV || 'development').trim(),
+  VOXBOARD_SECRET: voxboardSecret,
+  ALLOWED_ORIGINS: parseAllowedOrigins(),
+  TRUST_PROXY_HOPS: parseNonNegativeInt(process.env.TRUST_PROXY_HOPS, 1),
   SUPABASE_URL: process.env.SUPABASE_URL || '',
   SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY || '',
   SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY || '',
@@ -54,6 +98,10 @@ export const env = {
   MAX_WS_PAYLOAD_BYTES: parsePositiveInt(
     process.env.MAX_WS_PAYLOAD_BYTES,
     512 * 1024
+  ),
+  MAX_YJS_DOC_BYTES: parsePositiveInt(
+    process.env.MAX_YJS_DOC_BYTES,
+    4 * 1024 * 1024
   ),
   RATE_LIMIT_WINDOW_MS: parsePositiveInt(
     process.env.RATE_LIMIT_WINDOW_MS,

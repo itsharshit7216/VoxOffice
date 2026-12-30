@@ -23,7 +23,7 @@ import {
   Trash2,
   Type,
 } from 'lucide-react';
-import { getExportPptxUrl, importPptxFile } from '@/services/api';
+import { downloadRoomExport, importPptxFile } from '@/services/api';
 import {
   addSlideElementInYDoc,
   createSlideInYDoc,
@@ -550,14 +550,14 @@ export function SlideWorkspace({
               {importing ? 'Parsing...' : 'Import .pptx'}
             </button>
           )}
-          <a
-            href={getExportPptxUrl(roomCode, token, authToken)}
-            download
+          <button
+            type="button"
+            onClick={() => void downloadRoomExport(roomCode, 'pptx', token)}
             className="px-2.5 py-1 rounded-md glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
           >
             <Download className="h-3.5 w-3.5 text-slate-600" />
             Export .pptx
-          </a>
+          </button>
           <button
             type="button"
             onClick={() => window.print()}

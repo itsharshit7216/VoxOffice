@@ -3,7 +3,8 @@ import * as encoding from 'lib0/encoding';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import { getSupabaseAccessToken, supabase } from './supabase';
+import { mintWsTicket } from './api';
+import { supabase } from './supabase';
 import type {
   CaptionEntry,
   ChatMessage,
@@ -101,58 +102,64 @@ export class RoomRealtimeClient {
     if (this.closedManually) return;
     this.events.onConnectionStatus?.('connecting');
 
-    void getSupabaseAccessToken().then((authToken) => {
-      if (this.closedManually) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(
-        this.token
-      )}&authToken=${encodeURIComponent(authToken || '')}`;
-      const ws = new WebSocket(url);
-      ws.binaryType = 'arraybuffer';
-      this.ws = ws;
+    void mintWsTicket(this.token)
+      .then((ticket) => {
+        if (this.closedManually) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const url = `${proto}//${window.location.host}/ws?ticket=${encodeURIComponent(ticket)}`;
+        const ws = new WebSocket(url);
+        ws.binaryType = 'arraybuffer';
+        this.ws = ws;
 
-      ws.onopen = () => {
-        this.events.onConnectionStatus?.('connected');
-        this.sendSyncStep1(CH_DOC_SYNC, this.docYdoc);
-        this.sendSyncStep1(CH_SLIDES_SYNC, this.slidesYdoc);
+        ws.onopen = () => {
+          this.events.onConnectionStatus?.('connected');
+          this.sendSyncStep1(CH_DOC_SYNC, this.docYdoc);
+          this.sendSyncStep1(CH_SLIDES_SYNC, this.slidesYdoc);
 
-        const docAw = awarenessProtocol.encodeAwarenessUpdate(this.docAwareness, [
-          this.docYdoc.clientID,
-        ]);
-        this.sendBinary(CH_DOC_AWARENESS, docAw, true);
+          const docAw = awarenessProtocol.encodeAwarenessUpdate(this.docAwareness, [
+            this.docYdoc.clientID,
+          ]);
+          this.sendBinary(CH_DOC_AWARENESS, docAw, true);
 
-        const slAw = awarenessProtocol.encodeAwarenessUpdate(this.slidesAwareness, [
-          this.slidesYdoc.clientID,
-        ]);
-        this.sendBinary(CH_SLIDES_AWARENESS, slAw, true);
-      };
+          const slAw = awarenessProtocol.encodeAwarenessUpdate(this.slidesAwareness, [
+            this.slidesYdoc.clientID,
+          ]);
+          this.sendBinary(CH_SLIDES_AWARENESS, slAw, true);
+        };
 
-      ws.onmessage = (evt) => {
-        if (evt.data instanceof ArrayBuffer) {
-          this.handleBinaryMessage(new Uint8Array(evt.data));
-          return;
-        }
-        if (typeof evt.data === 'string') {
-          try {
-            const msg = JSON.parse(evt.data) as Record<string, unknown>;
-            this.handleJsonMessage(msg);
-          } catch {
-            // ignore
+        ws.onmessage = (evt) => {
+          if (evt.data instanceof ArrayBuffer) {
+            this.handleBinaryMessage(new Uint8Array(evt.data));
+            return;
           }
-        }
-      };
+          if (typeof evt.data === 'string') {
+            try {
+              const msg = JSON.parse(evt.data) as Record<string, unknown>;
+              this.handleJsonMessage(msg);
+            } catch {
+              // ignore
+            }
+          }
+        };
 
-      ws.onclose = () => {
-        if (this.closedManually) {
-          this.events.onConnectionStatus?.('closed');
-          return;
-        }
+        ws.onclose = () => {
+          if (this.closedManually) {
+            this.events.onConnectionStatus?.('closed');
+            return;
+          }
+          this.events.onConnectionStatus?.('reconnecting');
+          this.reconnectTimer = window.setTimeout(() => {
+            this.connect();
+          }, 1500);
+        };
+      })
+      .catch(() => {
+        if (this.closedManually) return;
         this.events.onConnectionStatus?.('reconnecting');
         this.reconnectTimer = window.setTimeout(() => {
           this.connect();
-        }, 1500);
-      };
-    });
+        }, 2000);
+      });
   }
 
   private sendSyncStep1(channel: number, doc: Y.Doc): void {

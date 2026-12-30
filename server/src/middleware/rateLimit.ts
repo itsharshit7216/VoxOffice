@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { env } from '../config/env.js';
 import { getRedisCommandClient, redisKey } from '../config/redis.js';
 
 interface RateBucket {
@@ -40,15 +41,33 @@ export interface RateCheckResult {
   retryAfterSec: number;
 }
 
+/**
+ * Extracts client IP safely without trusting spoofable client-supplied leftmost X-Forwarded-For values.
+ * For Express requests, relies on `req.ip` (bounded by `trust proxy` hop count).
+ * For raw Node `IncomingMessage` (WebSocket upgrades), takes the right-most proxy-appended entry only when `TRUST_PROXY_HOPS > 0`.
+ */
 export function extractClientIp(req: {
   ip?: string;
   headers?: Record<string, string | string[] | undefined>;
   socket?: { remoteAddress?: string };
 }): string {
-  const forwarded = req.headers?.['x-forwarded-for'];
-  const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-  const candidate = raw?.split(',')[0]?.trim() || req.ip || req.socket?.remoteAddress || 'unknown';
-  return candidate.replace(/^::ffff:/, '');
+  if (req.ip) {
+    return req.ip.replace(/^::ffff:/, '');
+  }
+  if (env.TRUST_PROXY_HOPS > 0) {
+    const forwarded = req.headers?.['x-forwarded-for'];
+    const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    if (raw) {
+      const parts = raw
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const idx = Math.max(0, parts.length - env.TRUST_PROXY_HOPS);
+      const candidate = parts[idx];
+      if (candidate) return candidate.replace(/^::ffff:/, '');
+    }
+  }
+  return (req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
 }
 
 export function consumeRateLimitSlot(
