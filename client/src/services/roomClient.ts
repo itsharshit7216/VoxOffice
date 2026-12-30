@@ -38,7 +38,8 @@ export interface RoomClientEvents {
   onLaserPointer?: (cursor: LaserCursor) => void;
   onChatMessage?: (message: ChatMessage) => void;
   onChatUpdated?: (messageId: string, isDecision: boolean) => void;
-  onForceFollowSync?: (presenter: PresenterState) => void;
+  onForceFollowSync?: (presenter: PresenterState, sharedBy?: string) => void;
+  onFileShareStopped?: (presenter: PresenterState, stoppedById: string, stoppedBy?: string) => void;
   onHostNotice?: (notice: ToastNotice) => void;
   onReaction?: (reaction: MeetingReaction) => void;
   onCaptionLine?: (caption: CaptionEntry) => void;
@@ -297,7 +298,16 @@ export class RoomRealtimeClient {
     } else if (type === 'CHAT_UPDATED') {
       this.events.onChatUpdated?.(String(msg.messageId), Boolean(msg.isDecision));
     } else if (type === 'FORCE_FOLLOW_SYNC') {
-      this.events.onForceFollowSync?.(msg.presenter as PresenterState);
+      this.events.onForceFollowSync?.(
+        msg.presenter as PresenterState,
+        typeof msg.sharedBy === 'string' ? msg.sharedBy : undefined
+      );
+    } else if (type === 'FILE_SHARE_STOPPED') {
+      this.events.onFileShareStopped?.(
+        msg.presenter as PresenterState,
+        String(msg.stoppedById ?? ''),
+        typeof msg.stoppedBy === 'string' ? msg.stoppedBy : undefined
+      );
     } else if (type === 'HOST_NOTICE') {
       this.events.onHostNotice?.({
         id: `${Date.now()}-${Math.random()}`,
@@ -342,6 +352,14 @@ export class RoomRealtimeClient {
 
   public sendPresenterNav(activeWorkspace: 'slides' | 'doc', activeSlideIndex: number): void {
     this.sendJson({ type: 'PRESENTER_NAV', activeWorkspace, activeSlideIndex });
+  }
+
+  public sendShareFileView(activeWorkspace: 'slides' | 'doc', activeSlideIndex = 0): void {
+    this.sendJson({ type: 'SHARE_FILE_VIEW', active: true, activeWorkspace, activeSlideIndex });
+  }
+
+  public sendStopFileView(): void {
+    this.sendJson({ type: 'SHARE_FILE_VIEW', active: false });
   }
 
   public sendLaserPointer(slideIndex: number, x: number, y: number, active: boolean): void {

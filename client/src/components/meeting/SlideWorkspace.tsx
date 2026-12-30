@@ -6,7 +6,6 @@ import {
   Bold,
   Circle,
   Copy,
-  Download,
   Eye,
   FileUp,
   Heading,
@@ -25,7 +24,7 @@ import {
   Type,
 } from 'lucide-react';
 import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
-import { downloadRoomExport, importPptxFile } from '@/services/api';
+import { importPptxFile } from '@/services/api';
 import {
   addSlideElementInYDoc,
   createSlideInYDoc,
@@ -37,6 +36,7 @@ import {
   type RoomRealtimeClient,
 } from '@/services/roomClient';
 import type { LaserCursor, PresenterState, SlideData, SlideElement } from '@/types';
+import { ShareFileButton } from './ShareFileButton';
 
 interface SlideWorkspaceProps {
   client: RoomRealtimeClient;
@@ -52,6 +52,9 @@ interface SlideWorkspaceProps {
   followPresenter: boolean;
   lockFreeRoam: boolean;
   onToggleFollow: (follow: boolean) => void;
+  isSharingFile?: boolean;
+  onShareWindow: (slideIndex: number) => void;
+  onStopShareWindow: () => void;
   laserCursors: LaserCursor[];
   onNotice: (level: 'info' | 'warning' | 'error', message: string) => void;
 }
@@ -73,6 +76,9 @@ export function SlideWorkspace({
   followPresenter,
   lockFreeRoam,
   onToggleFollow,
+  isSharingFile = false,
+  onShareWindow,
+  onStopShareWindow,
   laserCursors,
   onNotice,
 }: SlideWorkspaceProps) {
@@ -82,7 +88,6 @@ export function SlideWorkspace({
   const [editingElId, setEditingElId] = useState<string | null>(null);
   const [laserMode, setLaserMode] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [exporting, setExporting] = useState(false);
   const [remoteSelections, setRemoteSelections] = useState<
     Record<string, { name: string; color: string; slideId: string; elementId: string }>
   >({});
@@ -412,17 +417,6 @@ export function SlideWorkspace({
     }
   };
 
-  const handleExportPptx = async () => {
-    setExporting(true);
-    try {
-      await downloadRoomExport(roomCode, 'pptx', token);
-    } catch (err) {
-      onNotice('error', err instanceof Error ? err.message : 'Failed to export .pptx');
-    } finally {
-      setExporting(false);
-    }
-  };
-
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!laserMode || !activeSlide) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -568,19 +562,12 @@ export function SlideWorkspace({
               {importing ? 'Parsing...' : 'Import .pptx'}
             </button>
           )}
-          <button
-            type="button"
-            disabled={exporting}
-            onClick={() => void handleExportPptx()}
-            className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
-          >
-            {exporting ? (
-              <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
-            ) : (
-              <Download className="h-3.5 w-3.5 text-slate-600" />
-            )}
-            {exporting ? 'Exporting...' : 'Export .pptx'}
-          </button>
+          <ShareFileButton
+            isSharing={isSharingFile}
+            shareTitle="Show this slide on every participant's screen"
+            onShare={() => onShareWindow(effectiveSlideIndex)}
+            onStopShare={onStopShareWindow}
+          />
           <button
             type="button"
             onClick={() => window.print()}

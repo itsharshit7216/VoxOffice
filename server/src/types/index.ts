@@ -36,6 +36,7 @@ export interface PresenterState {
   activeWorkspace: WorkspaceTab;
   activeSlideIndex: number;
   syncVersion: number;
+  isSharing?: boolean;
 }
 
 export interface Participant {

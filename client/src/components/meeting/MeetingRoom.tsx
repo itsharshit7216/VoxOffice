@@ -1,18 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
-  Check,
-  Clock,
-  Copy,
   Download,
-  FileText,
   MessageSquare,
   Mic,
   MicOff,
   MonitorOff,
-  Presentation,
   Shield,
-  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -150,11 +143,9 @@ export function MeetingRoom({
 
   const [laserCursors, setLaserCursors] = useState<LaserCursor[]>([]);
   const [notices, setNotices] = useState<ToastNotice[]>([]);
-  const [copiedInvite, setCopiedInvite] = useState(false);
   const [addOthersOpen, setAddOthersOpen] = useState(false);
   const [kickedReason, setKickedReason] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [supabaseToken, setSupabaseToken] = useState('');
   const [exportingFormat, setExportingFormat] = useState<'docx' | 'pptx' | null>(null);
 
@@ -320,11 +311,29 @@ export function MeetingRoom({
           chat: prev.chat.map((c) => (c.id === messageId ? { ...c, isDecision } : c)),
         }));
       },
-      onForceFollowSync: (presenter) => {
+      onForceFollowSync: (presenter, sharedBy) => {
         setFollowPresenter(true);
         setStageMode(presenter.activeWorkspace);
         setRoom((prev) => ({ ...prev, presenter }));
-        pushNotice('info', 'Synchronized to presenter view.');
+        if (sharedBy) {
+          pushNotice(
+            'info',
+            presenter.activeWorkspace === 'doc'
+              ? `${sharedBy} is showing the Word document to everyone.`
+              : `${sharedBy} is showing Slide ${presenter.activeSlideIndex + 1} to everyone.`
+          );
+        } else {
+          pushNotice('info', 'Synchronized to presenter view.');
+        }
+      },
+      onFileShareStopped: (presenter, stoppedById, stoppedBy) => {
+        setRoom((prev) => ({ ...prev, presenter }));
+        if (stoppedById && stoppedById !== initialParticipantId) {
+          setStageMode('users');
+          pushNotice('info', `${stoppedBy || 'Presenter'} stopped showing the file.`);
+        } else {
+          pushNotice('info', 'Stopped showing this file to everyone.');
+        }
       },
       onHostNotice: (n) => pushNotice(n.level, n.message),
       onReaction: (reaction) => {
@@ -450,7 +459,6 @@ export function MeetingRoom({
     const updateTimer = () => {
       const current = Date.now();
       const end = room.endedAt ?? current;
-      setNowMs(current);
       setElapsedSec(Math.max(0, Math.floor((end - room.createdAt) / 1000)));
     };
     updateTimer();
@@ -576,15 +584,6 @@ export function MeetingRoom({
     Math.floor((elapsedSec % 3600) / 60)
   ).padStart(2, '0')}:${String(elapsedSec % 60).padStart(2, '0')}`;
 
-  const scheduledEndAt = room.policies.scheduledEndAt ?? null;
-  const remainingSec = scheduledEndAt ? Math.max(0, Math.ceil((scheduledEndAt - nowMs) / 1000)) : null;
-  const formattedRemaining =
-    remainingSec !== null
-      ? `${String(Math.floor(remainingSec / 3600)).padStart(2, '0')}:${String(
-          Math.floor((remainingSec % 3600) / 60)
-        ).padStart(2, '0')}:${String(remainingSec % 60).padStart(2, '0')}`
-      : null;
-
   const switchStageTool = (mode: 'users' | 'doc' | 'slides') => {
     if ((mode === 'doc' || mode === 'slides') && !canUseTools) {
       pushNotice('warning', 'Word & PPT tools access restricted by host.');
@@ -619,6 +618,20 @@ export function MeetingRoom({
     }
   };
 
+  const handleShareCurrentFile = (workspace: 'doc' | 'slides', slideIndex = 0) => {
+    if (!clientRef.current) return;
+    if (!canUseTools) {
+      pushNotice('warning', 'Tools access restricted by host.');
+      return;
+    }
+    setFollowPresenter(true);
+    clientRef.current.sendShareFileView(workspace, slideIndex);
+  };
+
+  const handleStopShareCurrentFile = () => {
+    clientRef.current?.sendStopFileView();
+  };
+
   const handleToggleDrawerTab = (tab: 'host' | 'participants' | 'chat') => {
     if (drawerOpen && rightTab === tab) {
       setDrawerOpen(false);
@@ -646,17 +659,6 @@ export function MeetingRoom({
       return;
     }
     setActiveModal(action);
-  };
-
-  const copyInvite = async () => {
-    const url = `${window.location.origin}/room/${encodeURIComponent(room.code)}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedInvite(true);
-      window.setTimeout(() => setCopiedInvite(false), 1800);
-    } catch {
-      pushNotice('info', `Room link: ${url}`);
-    }
   };
 
   const handleEndedExport = async (format: 'docx' | 'pptx') => {
@@ -696,107 +698,6 @@ export function MeetingRoom({
           )}`}
         />
       )}
-
-      {/* Minimal Top Bar */}
-      <header className="relative z-10 no-print border-b glass-bar px-4 md:px-5 py-2.5 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h1 className="text-sm font-semibold text-slate-900 truncate">{room.title}</h1>
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-md glass-subpanel text-slate-800 shrink-0">
-            {room.code}
-          </span>
-          <span
-            className={`h-2 w-2 rounded-full shrink-0 ${
-              connStatus === 'connected' ? 'bg-emerald-500' : 'bg-amber-500'
-            }`}
-            title={`Connection: ${connStatus}`}
-          />
-          {(connStatus === 'connecting' || connStatus === 'reconnecting') && (
-            <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md border border-amber-400/60 bg-amber-500/20 text-amber-900 shrink-0">
-              <LoadingSpinner className="h-3 w-3 text-amber-800" />
-              {connStatus === 'connecting' ? 'Connecting...' : 'Reconnecting...'}
-            </span>
-          )}
-          {formattedRemaining && (
-            <span
-              className={`hidden sm:inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md border shrink-0 ${
-                remainingSec !== null && remainingSec <= 300
-                  ? 'border-amber-400/60 bg-amber-500/20 text-amber-900'
-                  : 'glass-subpanel text-slate-700'
-              }`}
-              title="Scheduled meeting end countdown"
-            >
-              <Clock className="h-3 w-3" />
-              Ends in {formattedRemaining}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {stageMode !== 'users' && (
-            <button
-              type="button"
-              onClick={() => switchStageTool('users')}
-              className="px-3 py-1.5 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 inline-flex items-center gap-1.5 transition"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              All users
-            </button>
-          )}
-
-          {(stageMode === 'doc' || stageMode === 'slides') && (
-            <div className="hidden sm:flex items-center rounded-lg glass-subpanel p-0.5">
-              <button
-                type="button"
-                onClick={() => switchStageTool('slides')}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 transition ${
-                  stageMode === 'slides'
-                    ? 'glass-btn-primary text-white'
-                    : 'text-slate-700 hover:text-slate-950'
-                }`}
-              >
-                <Presentation className="h-3.5 w-3.5" /> PPT
-              </button>
-              <button
-                type="button"
-                onClick={() => switchStageTool('doc')}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1 transition ${
-                  stageMode === 'doc'
-                    ? 'glass-btn-primary text-white'
-                    : 'text-slate-700 hover:text-slate-950'
-                }`}
-              >
-                <FileText className="h-3.5 w-3.5" /> Word
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setAddOthersOpen(true)}
-            className="px-3 py-1.5 rounded-full glass-btn-primary text-xs font-medium text-white flex items-center gap-1.5 transition"
-          >
-            <UserPlus className="h-3.5 w-3.5" />
-            <span>Add others</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void copyInvite()}
-            title="Copy meeting link"
-            className="px-2.5 py-1.5 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
-          >
-            {copiedInvite ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5 text-slate-600" /> Copy link
-              </>
-            )}
-          </button>
-        </div>
-      </header>
 
       {/* Main Meeting Stage + On-Demand Right Drawer */}
       <div className="relative z-10 flex-1 flex min-h-0">
@@ -872,6 +773,13 @@ export function MeetingRoom({
               followPresenter={followPresenter}
               lockFreeRoam={room.policies.lockFreeRoam}
               onToggleFollow={setFollowPresenter}
+              isSharingFile={
+                Boolean(room.presenter.isSharing) &&
+                room.presenter.presenterId === selfId &&
+                room.presenter.activeWorkspace === 'slides'
+              }
+              onShareWindow={(slideIndex) => handleShareCurrentFile('slides', slideIndex)}
+              onStopShareWindow={handleStopShareCurrentFile}
               laserCursors={laserCursors}
               onNotice={pushNotice}
             />
@@ -887,6 +795,13 @@ export function MeetingRoom({
               selfColor={self.color}
               canEdit={canEditDoc}
               isDocLocked={room.policies.docLocked}
+              isSharingFile={
+                Boolean(room.presenter.isSharing) &&
+                room.presenter.presenterId === selfId &&
+                room.presenter.activeWorkspace === 'doc'
+              }
+              onShareWindow={() => handleShareCurrentFile('doc')}
+              onStopShareWindow={handleStopShareCurrentFile}
               onNotice={pushNotice}
             />
           )}

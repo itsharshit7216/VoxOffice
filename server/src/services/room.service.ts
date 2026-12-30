@@ -1524,6 +1524,86 @@ async function handleJsonClientMessage(
     return;
   }
 
+  if (type === 'SHARE_FILE_VIEW') {
+    if (room.status === 'ENDED') return;
+    if (msg.active === false) {
+      const canStop =
+        room.presenter.presenterId === actor.id || isHostOrCoHost(actor.role);
+      if (!canStop) return;
+
+      room.presenter.isSharing = false;
+      room.presenter.syncVersion += 1;
+      if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+
+      const stopPayload = {
+        type: 'FILE_SHARE_STOPPED',
+        presenter: { ...room.presenter },
+        stoppedById: actor.id,
+        stoppedBy: actor.name,
+      };
+      for (const conn of room.connections.values()) {
+        sendJson(conn.ws, stopPayload);
+      }
+      void publishRoomEvent(room.id, {
+        eventType: 'BROADCAST_JSON',
+        payload: stopPayload,
+      });
+      recordAudit(
+        room,
+        actor.name,
+        'STOPPED_FILE_VIEW',
+        room.presenter.activeWorkspace === 'doc' ? 'Word document' : 'Slides',
+        actor.authUserId,
+        sb ?? undefined
+      );
+      broadcastRoomSnapshot(room);
+      return;
+    }
+
+    if (!effectiveCanUseTools(room, actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Tools access restricted by host.',
+      });
+      return;
+    }
+    const workspace = msg.activeWorkspace === 'doc' ? 'doc' : 'slides';
+    const rawSlideIdx = Number(msg.activeSlideIndex ?? 0);
+    const slideIndex = Number.isFinite(rawSlideIdx) && rawSlideIdx >= 0 ? Math.floor(rawSlideIdx) : 0;
+
+    room.presenter.presenterId = actor.id;
+    room.presenter.activeWorkspace = workspace;
+    room.presenter.activeSlideIndex = workspace === 'slides' ? slideIndex : room.presenter.activeSlideIndex;
+    room.presenter.isSharing = true;
+    room.presenter.syncVersion += 1;
+
+    if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+
+    const payload = {
+      type: 'FORCE_FOLLOW_SYNC',
+      presenter: { ...room.presenter },
+      sharedBy: actor.name,
+    };
+    for (const conn of room.connections.values()) {
+      sendJson(conn.ws, payload);
+    }
+    void publishRoomEvent(room.id, {
+      eventType: 'BROADCAST_JSON',
+      payload,
+    });
+    recordAudit(
+      room,
+      actor.name,
+      'SHARED_FILE_VIEW',
+      workspace === 'doc' ? 'Word document' : `Slide #${slideIndex + 1}`,
+      actor.authUserId,
+      sb ?? undefined
+    );
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
   if (type === 'LASER_POINTER') {
     if (!effectiveCanEditSlides(room, actor) && actor.id !== room.presenter.presenterId) return;
     for (const [uid, conn] of room.connections.entries()) {

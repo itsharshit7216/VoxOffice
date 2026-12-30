@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
+  ArrowLeft,
   Captions,
   FileText,
   Hand,
@@ -186,6 +187,20 @@ export function MeetingBottomBar({
 
         {/* Center: Primary Call Controls */}
         <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 mx-auto">
+          {/* Back to All Users (shown when viewing Word, PPT, or Screen Share) */}
+          {stageMode !== 'users' && (
+            <button
+              type="button"
+              onClick={() => onSelectStageTool('users')}
+              title="Back to all users"
+              aria-label="All users"
+              className="h-10 px-3.5 rounded-full border glass-btn-secondary text-slate-900 hover:bg-white/30 text-xs font-medium inline-flex items-center gap-1.5 transition"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              <span>All users</span>
+            </button>
+          )}
+
           {/* Mic Mute / Unmute */}
           <button
             type="button"

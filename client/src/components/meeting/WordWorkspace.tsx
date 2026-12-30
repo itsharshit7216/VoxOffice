@@ -13,7 +13,6 @@ import {
   AlignRight,
   Bold,
   Code,
-  Download,
   FileUp,
   Heading1,
   Heading2,
@@ -34,8 +33,9 @@ import {
   Undo2,
 } from 'lucide-react';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
-import { downloadRoomExport, importDocxFile } from '@/services/api';
+import { importDocxFile } from '@/services/api';
 import type { RoomRealtimeClient } from '@/services/roomClient';
+import { ShareFileButton } from './ShareFileButton';
 
 interface WordWorkspaceProps {
   client: RoomRealtimeClient;
@@ -46,6 +46,9 @@ interface WordWorkspaceProps {
   selfColor: string;
   canEdit: boolean;
   isDocLocked: boolean;
+  isSharingFile?: boolean;
+  onShareWindow: () => void;
+  onStopShareWindow: () => void;
   onNotice: (level: 'info' | 'warning' | 'error', message: string) => void;
 }
 
@@ -58,12 +61,14 @@ export function WordWorkspace({
   selfColor,
   canEdit,
   isDocLocked,
+  isSharingFile = false,
+  onShareWindow,
+  onStopShareWindow,
   onNotice,
 }: WordWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = useState(false);
-  const [exporting, setExporting] = useState(false);
   const [wordCount, setWordCount] = useState(0);
   const [activeCoEditors, setActiveCoEditors] = useState<Array<{ name: string; color: string }>>([]);
 
@@ -169,17 +174,6 @@ export function WordWorkspace({
       if (src) editor.chain().focus().setImage({ src }).run();
     };
     reader.readAsDataURL(file);
-  };
-
-  const handleExportDocx = async () => {
-    setExporting(true);
-    try {
-      await downloadRoomExport(roomCode, 'docx', token);
-    } catch (err) {
-      onNotice('error', err instanceof Error ? err.message : 'Failed to export .docx');
-    } finally {
-      setExporting(false);
-    }
   };
 
   if (!editor) {
@@ -406,19 +400,12 @@ export function WordWorkspace({
               {importing ? 'Importing...' : 'Import .docx'}
             </button>
           )}
-          <button
-            type="button"
-            disabled={exporting}
-            onClick={() => void handleExportDocx()}
-            className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
-          >
-            {exporting ? (
-              <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
-            ) : (
-              <Download className="h-3.5 w-3.5 text-slate-600" />
-            )}
-            {exporting ? 'Exporting...' : 'Export .docx'}
-          </button>
+          <ShareFileButton
+            isSharing={isSharingFile}
+            shareTitle="Show this Word document on every participant's screen"
+            onShare={onShareWindow}
+            onStopShare={onStopShareWindow}
+          />
           <button
             type="button"
             onClick={() => window.print()}
