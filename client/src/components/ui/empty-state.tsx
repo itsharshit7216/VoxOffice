@@ -1,5 +1,6 @@
 import type { LucideIcon } from 'lucide-react';
 import { Loader2 } from 'lucide-react';
+import { LoaderOne } from '@/components/ui/loader';
 import { cn } from '@/lib/utils';
 
 export function LoadingSpinner({ className }: { className?: string }) {
@@ -18,12 +19,12 @@ export function LoadingCard({ label, description, className }: LoadingCardProps)
       role="status"
       aria-live="polite"
       className={cn(
-        'inline-flex items-center gap-3 rounded-2xl glass-panel px-5 py-3.5 text-slate-900',
+        'inline-flex flex-col items-center justify-center gap-3 rounded-2xl glass-panel px-7 py-5 text-center text-slate-900',
         className
       )}
     >
-      <LoadingSpinner className="h-4 w-4 text-[#7c5dfa]" />
-      <div className="min-w-0 text-left">
+      <LoaderOne aria-hidden="true" />
+      <div className="min-w-0">
         <div className="text-xs font-semibold text-slate-900">{label}</div>
         {description && <div className="text-[11px] text-slate-600 mt-0.5">{description}</div>}
       </div>

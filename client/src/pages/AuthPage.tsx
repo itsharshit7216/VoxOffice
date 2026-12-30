@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, KeyRound, Mail, Radio, ShieldCheck } from 'lucide-react';
 import { LoadingSpinner } from '@/components/ui/empty-state';
+import { LoaderOne } from '@/components/ui/loader';
 import {
   loginUser,
   registerUser,
@@ -704,8 +705,8 @@ export function AuthPage({
           )}
 
           {mode === 'confirm-link' && (
-            <div className="mt-5 py-4 flex items-center justify-center gap-2 text-xs text-slate-700">
-              <LoadingSpinner className="h-4 w-4 text-[#7c5dfa]" />
+            <div className="mt-5 py-6 flex flex-col items-center justify-center gap-3 text-xs text-slate-700">
+              <LoaderOne aria-hidden="true" />
               <span>Validating your verification token...</span>
             </div>
           )}

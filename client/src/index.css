@@ -381,6 +381,41 @@
   animation: voxReactionFloat 3.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+@keyframes loaderOneBounce {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(10px);
+  }
+}
+
+@keyframes loaderOneBounceSm {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.loader-one-dot {
+  animation: loaderOneBounce 1s ease-in-out infinite;
+}
+
+.loader-one-dot-sm {
+  animation: loaderOneBounceSm 0.9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loader-one-dot,
+  .loader-one-dot-sm {
+    animation: none;
+  }
+}
+
 /* Clean Chromium PDF Printing */
 @media print {
   body {

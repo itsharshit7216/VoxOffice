@@ -22,8 +22,10 @@ async function loadUiTestHarness() {
         import { renderToStaticMarkup } from 'react-dom/server';
         import { Clock } from 'lucide-react';
         import { EmptyState, LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
+        import { LoaderOne } from '@/components/ui/loader';
         import { Skeleton } from '@/components/ui/skeleton';
 
+        export const renderLoaderOne = (props) => renderToStaticMarkup(<LoaderOne {...props} />);
         export const renderSpinner = (cls) => renderToStaticMarkup(<LoadingSpinner className={cls} />);
         export const renderLoadingCard = (props) => renderToStaticMarkup(<LoadingCard {...props} />);
         export const renderEmptyState = (props) =>
@@ -69,7 +71,12 @@ describe('shared loading and empty-state UI components', () => {
     cleanup?.();
   });
 
-  it('renders accessible LoadingSpinner, LoadingCard, and Skeleton markup', () => {
+  it('renders accessible LoaderOne, LoadingSpinner, LoadingCard, and Skeleton markup', () => {
+    const loaderHtml = harness.renderLoaderOne({});
+    assert.match(loaderHtml, /role="status"/);
+    assert.match(loaderHtml, /aria-label="Loading"/);
+    assert.equal((loaderHtml.match(/loader-one-dot/g) || []).length, 3);
+
     const spinnerHtml = harness.renderSpinner('h-5 w-5');
     assert.match(spinnerHtml, /animate-spin/);
     assert.match(spinnerHtml, /aria-hidden="true"/);
@@ -80,6 +87,7 @@ describe('shared loading and empty-state UI components', () => {
     });
     assert.match(cardHtml, /role="status"/);
     assert.match(cardHtml, /aria-live="polite"/);
+    assert.equal((cardHtml.match(/loader-one-dot/g) || []).length, 3);
     assert.match(cardHtml, /Loading VoxBoard\.\.\./);
     assert.match(cardHtml, /Checking your session/);
 

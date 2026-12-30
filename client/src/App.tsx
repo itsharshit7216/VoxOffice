@@ -12,6 +12,7 @@ import { RotateCcw, Shield, X } from 'lucide-react';
 import { AppSidebar } from '@/components/layout/AppSidebar';
 import { MeetingRoom } from '@/components/meeting/MeetingRoom';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
+import { LoaderOne } from '@/components/ui/loader';
 import {
   SidebarInset,
   SidebarProvider,
@@ -205,8 +206,8 @@ function WaitingRoomScreen({
           <h2 className="text-sm font-semibold text-slate-900">{waiting.roomTitle}</h2>
           <p className="text-xs font-mono text-slate-600 mt-0.5">{waiting.roomCode}</p>
         </div>
-        <p className="text-xs text-slate-600 inline-flex items-center justify-center gap-2">
-          {!denied && <LoadingSpinner className="h-3.5 w-3.5 text-[#7c5dfa]" />}
+        <p className="text-xs text-slate-600 inline-flex flex-col items-center justify-center gap-2">
+          {!denied && <LoaderOne size="sm" aria-hidden="true" />}
           <span className={denied ? 'text-rose-700 font-medium' : undefined}>
             {denied || 'Waiting for host admission...'}
           </span>
