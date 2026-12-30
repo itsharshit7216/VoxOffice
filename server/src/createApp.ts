@@ -11,7 +11,7 @@ import { roomsRouter } from './routes/rooms.routes.js';
 import { workspaceRouter } from './routes/workspace.routes.js';
 
 const PROJECT_VERCEL_PREVIEW_RE =
-  /^https:\/\/voxoffice-[a-z0-9]+-itsharshit7216-9798s-projects\.vercel\.app$/i;
+  /^https:\/\/voxoffice-[a-z0-9-]+-itsharshit7216-9798s-projects\.vercel\.app$/i;
 
 export function isOriginAllowed(origin: string | undefined | null, hostHeader?: string): boolean {
   if (!origin) return true; // Same-origin or non-browser client

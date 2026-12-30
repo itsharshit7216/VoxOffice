@@ -6,9 +6,9 @@ const DEFAULT_ALLOWED_ORIGINS = [
   'http://127.0.0.1:4000',
 ];
 
-// Matches deployment-specific preview URLs strictly inside this Vercel project & team scope only
+// Matches deployment-hash and git-branch preview URLs strictly inside this Vercel project & team scope only
 const PROJECT_VERCEL_PREVIEW_RE =
-  /^https:\/\/voxoffice-[a-z0-9]+-itsharshit7216-9798s-projects\.vercel\.app$/i;
+  /^https:\/\/voxoffice-[a-z0-9-]+-itsharshit7216-9798s-projects\.vercel\.app$/i;
 
 function parseAllowedOrigins(): string[] {
   const raw = (Deno.env.get('ALLOWED_ORIGINS') ?? '').trim();
