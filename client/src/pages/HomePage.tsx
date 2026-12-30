@@ -9,6 +9,7 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowRight, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { LoadingSpinner } from '@/components/ui/empty-state';
 import {
   Dialog,
   DialogClose,
@@ -85,11 +86,12 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
   const [laterLink, setLaterLink] = useState<LaterMeetingLink | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'new' | 'join' | null>(null);
+  const busy = busyAction !== null;
 
   const handleInstantMeeting = async () => {
     setError(null);
-    setBusy(true);
+    setBusyAction('new');
     try {
       const created = await createMeetingRoom({
         title: 'Untitled Meeting',
@@ -99,13 +101,13 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start meeting');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleCreateForLater = async () => {
     setError(null);
-    setBusy(true);
+    setBusyAction('new');
     try {
       const created = await createMeetingRoom({
         title: 'Scheduled Meeting',
@@ -117,13 +119,13 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create meeting link');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleScheduleCalendar = async () => {
     setError(null);
-    setBusy(true);
+    setBusyAction('new');
     const calTab = window.open('about:blank', '_blank');
     try {
       const created = await createMeetingRoom({
@@ -142,7 +144,7 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
       calTab?.close();
       setError(err instanceof Error ? err.message : 'Unable to schedule meeting');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -159,7 +161,7 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
     if (!code) return;
 
     setError(null);
-    setBusy(true);
+    setBusyAction('join');
     try {
       const res = await joinMeetingRoom({
         code,
@@ -186,7 +188,7 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
       }
       setError(msg);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -200,10 +202,19 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
             <DropdownMenu>
               <DropdownMenuTrigger
                 disabled={busy}
-                className="shrink-0 inline-flex items-center justify-center gap-2 rounded-lg glass-btn-primary disabled:opacity-45 text-white text-xs font-medium px-4 py-2.5 transition"
+                className="shrink-0 inline-flex items-center justify-center gap-2 rounded-lg glass-btn-primary disabled:opacity-55 text-white text-xs font-medium px-4 py-2.5 transition"
               >
-                <Plus className="h-4 w-4" />
-                <span>New meeting</span>
+                {busyAction === 'new' ? (
+                  <>
+                    <LoadingSpinner className="h-4 w-4" />
+                    <span>Starting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-4 w-4" />
+                    <span>New meeting</span>
+                  </>
+                )}
               </DropdownMenuTrigger>
               <DropdownMenuContent
                 align="start"
@@ -258,8 +269,17 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
                   disabled={!canJoin}
                   className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-lg glass-btn-secondary disabled:opacity-45 text-slate-900 text-xs font-medium px-4 py-2.5 transition"
                 >
-                  <span>Join</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
+                  {busyAction === 'join' ? (
+                    <>
+                      <LoadingSpinner className="h-3.5 w-3.5" />
+                      <span>Joining...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>Join</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </>
+                  )}
                 </button>
               </div>
 

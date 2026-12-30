@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Mail, UserPlus, X } from 'lucide-react';
+import { AlertCircle, Check, Mail, Search, UserPlus, X } from 'lucide-react';
 import {
   Dialog,
   DialogClose,
   DialogContent,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { EmptyState } from '@/components/ui/empty-state';
+import { Skeleton } from '@/components/ui/skeleton';
 import { type ContactSuggestion, fetchContacts } from '@/services/api';
 
 const RECENT_INVITEES_KEY = 'voxboard_recent_invitees';
@@ -73,6 +75,9 @@ export function AddPeopleDialog({
 }: AddPeopleDialogProps) {
   const [query, setQuery] = useState('');
   const [contacts, setContacts] = useState<ContactSuggestion[]>(loadSavedInvitees);
+  const [loadingContacts, setLoadingContacts] = useState(false);
+  const [contactsError, setContactsError] = useState<string | null>(null);
+  const [contactsRefreshKey, setContactsRefreshKey] = useState(0);
   const [selected, setSelected] = useState<ContactSuggestion[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -80,6 +85,8 @@ export function AddPeopleDialog({
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setContactsError(null);
+    setLoadingContacts(true);
     let cancelled = false;
     void fetchContacts()
       .then((serverContacts) => {
@@ -92,11 +99,18 @@ export function AddPeopleDialog({
         }
         setContacts(Array.from(map.values()));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) {
+          setContactsError('Could not load past collaborators.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingContacts(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [open, hostEmail]);
+  }, [open, hostEmail, contactsRefreshKey]);
 
   const trimmedQuery = query.trim().toLowerCase();
 
@@ -257,7 +271,28 @@ export function AddPeopleDialog({
 
         {/* Suggestions List */}
         <div className="max-h-64 overflow-y-auto py-1">
-          <div className="px-5 pt-2.5 pb-1.5 text-xs font-medium text-slate-600">Suggestions</div>
+          <div className="px-5 pt-2.5 pb-1.5 flex items-center justify-between text-xs font-medium text-slate-600">
+            <span>Suggestions</span>
+            {loadingContacts && filteredSuggestions.length > 0 && (
+              <span className="text-[11px] text-slate-500">Syncing...</span>
+            )}
+          </div>
+
+          {contactsError && (
+            <div className="mx-5 mb-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-800 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-700" />
+                {contactsError}
+              </span>
+              <button
+                type="button"
+                onClick={() => setContactsRefreshKey((k) => k + 1)}
+                className="font-semibold text-rose-700 hover:text-rose-950 shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {showCustomAddRow && (
             <button
@@ -278,12 +313,29 @@ export function AddPeopleDialog({
             </button>
           )}
 
-          {filteredSuggestions.length === 0 && !showCustomAddRow ? (
-            <div className="px-5 py-6 text-center text-xs text-slate-600">
-              {trimmedQuery
-                ? 'Press Enter with a valid email address to add.'
-                : 'Enter an email above to invite participants. Past collaborators also appear here.'}
+          {loadingContacts && filteredSuggestions.length === 0 && !showCustomAddRow ? (
+            <div className="px-5 py-2 space-y-2.5" aria-busy="true" aria-label="Loading contacts">
+              {[0, 1, 2].map((idx) => (
+                <div key={idx} className="flex items-center gap-3.5 py-1">
+                  <Skeleton className="h-9 w-9 rounded-full shrink-0" />
+                  <div className="flex-1 space-y-1.5">
+                    <Skeleton className="h-3.5 w-32" />
+                    <Skeleton className="h-3 w-44" />
+                  </div>
+                </div>
+              ))}
             </div>
+          ) : filteredSuggestions.length === 0 && !showCustomAddRow ? (
+            <EmptyState
+              compact
+              icon={trimmedQuery ? Search : Mail}
+              title={trimmedQuery ? 'No matching contacts' : 'No past collaborators yet'}
+              description={
+                trimmedQuery
+                  ? 'Type a full valid email address and press Enter to invite them.'
+                  : 'Enter an email above to invite participants. Past collaborators will appear here.'
+              }
+            />
           ) : (
             filteredSuggestions.map((person) => {
               const checked = selectedSet.has(person.email);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookmarkCheck, Send } from 'lucide-react';
+import { BookmarkCheck, MessageSquare, Send } from 'lucide-react';
+import { EmptyState } from '@/components/ui/empty-state';
 import type { RoomRealtimeClient } from '@/services/roomClient';
 import type { ChatMessage, Participant } from '@/types';
 
@@ -63,7 +64,27 @@ export function ChatPanel({ client, messages, self }: ChatPanelProps) {
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2">
         {visibleMessages.length === 0 ? (
-          <div className="text-xs text-slate-600 text-center py-8">No messages</div>
+          <EmptyState
+            compact
+            icon={filter === 'decisions' ? BookmarkCheck : MessageSquare}
+            title={filter === 'decisions' ? 'No decisions pinned' : 'No messages yet'}
+            description={
+              filter === 'decisions'
+                ? 'Mark a message as a decision or pin an existing chat message.'
+                : 'Start the conversation with your team below.'
+            }
+            action={
+              filter === 'decisions' ? (
+                <button
+                  type="button"
+                  onClick={() => setFilter('all')}
+                  className="px-3 py-1 rounded-lg glass-btn-secondary text-[11px] font-medium text-slate-900 transition"
+                >
+                  Show all messages
+                </button>
+              ) : undefined
+            }
+          />
         ) : (
           visibleMessages.map((m) => (
             <div
@@ -120,7 +141,8 @@ export function ChatPanel({ client, messages, self }: ChatPanelProps) {
           />
           <button
             type="submit"
-            className="p-2 rounded-lg glass-btn-primary text-white transition"
+            disabled={!text.trim()}
+            className="p-2 rounded-lg glass-btn-primary disabled:opacity-45 text-white transition"
             title="Send"
           >
             <Send className="h-3.5 w-3.5" />

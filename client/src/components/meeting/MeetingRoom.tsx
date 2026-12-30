@@ -41,6 +41,7 @@ import {
   effectiveCanSpeak,
   effectiveCanUseTools,
 } from '@/lib/permissions';
+import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { AddPeopleDialog } from './AddPeopleDialog';
 import { ChatPanel } from './ChatPanel';
 import { HostControllerPanel } from './HostControllerPanel';
@@ -155,6 +156,7 @@ export function MeetingRoom({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [supabaseToken, setSupabaseToken] = useState('');
+  const [exportingFormat, setExportingFormat] = useState<'docx' | 'pptx' | null>(null);
 
   const clientRef = useRef<RoomRealtimeClient | null>(null);
   const voiceRef = useRef<VoiceEngine | null>(null);
@@ -657,6 +659,17 @@ export function MeetingRoom({
     }
   };
 
+  const handleEndedExport = async (format: 'docx' | 'pptx') => {
+    setExportingFormat(format);
+    try {
+      await downloadRoomExport(room.code, format, token);
+    } catch (err) {
+      pushNotice('error', err instanceof Error ? err.message : `Failed to export .${format}`);
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
   const pendingCount =
     room.waitingRoom.length + room.participants.filter((p) => p.handRaised).length;
   const client = clientRef.current;
@@ -697,6 +710,12 @@ export function MeetingRoom({
             }`}
             title={`Connection: ${connStatus}`}
           />
+          {(connStatus === 'connecting' || connStatus === 'reconnecting') && (
+            <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-md border border-amber-400/60 bg-amber-500/20 text-amber-900 shrink-0">
+              <LoadingSpinner className="h-3 w-3 text-amber-800" />
+              {connStatus === 'connecting' ? 'Connecting...' : 'Reconnecting...'}
+            </span>
+          )}
           {formattedRemaining && (
             <span
               className={`hidden sm:inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md border shrink-0 ${
@@ -829,9 +848,10 @@ export function MeetingRoom({
                     className="max-h-full max-w-full rounded-xl object-contain"
                   />
                 ) : (
-                  <div className="text-xs text-slate-600">
-                    Waiting for presenter video stream...
-                  </div>
+                  <LoadingCard
+                    label="Waiting for presenter video stream..."
+                    description="Connecting screen share feed"
+                  />
                 )}
               </div>
             </div>
@@ -1177,17 +1197,29 @@ export function MeetingRoom({
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => void downloadRoomExport(room.code, 'docx', token)}
-                  className="py-2 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleEndedExport('docx')}
+                  className="py-2 rounded-lg glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
                 >
-                  <Download className="h-3.5 w-3.5" /> .docx
+                  {exportingFormat === 'docx' ? (
+                    <LoadingSpinner className="h-3.5 w-3.5" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  .docx
                 </button>
                 <button
                   type="button"
-                  onClick={() => void downloadRoomExport(room.code, 'pptx', token)}
-                  className="py-2 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleEndedExport('pptx')}
+                  className="py-2 rounded-lg glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center justify-center gap-1.5 transition"
                 >
-                  <Download className="h-3.5 w-3.5" /> .pptx
+                  {exportingFormat === 'pptx' ? (
+                    <LoadingSpinner className="h-3.5 w-3.5" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  .pptx
                 </button>
               </div>
             )}

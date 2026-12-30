@@ -1,21 +1,28 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { AlertCircle, RefreshCw } from 'lucide-react';
+import { Skeleton } from '@/components/ui/skeleton';
 import { fetchSystemTelemetry } from '@/services/api';
 import { subscribeToSupabaseTables } from '@/services/supabase';
 import type { SystemTelemetry } from '@/types';
 
 export function ArchitecturePage() {
   const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       setTelemetry(await fetchSystemTelemetry());
-    } catch {
-      // ignore
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Unable to fetch live server telemetry.'
+      );
     } finally {
       setLoading(false);
+      setHasLoaded(true);
     }
   };
 
@@ -41,50 +48,91 @@ export function ArchitecturePage() {
       </header>
 
       <div className="max-w-5xl w-full mx-auto p-6 space-y-6">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {loadError && (
+          <div className="rounded-xl border border-rose-500/35 bg-rose-500/15 backdrop-blur-md px-4 py-2.5 text-xs text-rose-800 flex items-center justify-between gap-3">
+            <span className="flex items-center gap-2 font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-700" />
+              {loadError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="shrink-0 px-2.5 py-1 rounded-lg glass-btn-secondary text-[11px] font-medium text-slate-900 transition"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3" aria-busy={!hasLoaded && loading}>
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Runtime</div>
-            <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
-              {telemetry?.nodeVersion ?? '—'}
-            </div>
+            {!hasLoaded && loading ? (
+              <Skeleton className="mt-2 h-4 w-20" />
+            ) : (
+              <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
+                {telemetry?.nodeVersion ?? (loadError ? 'Unavailable' : '—')}
+              </div>
+            )}
           </div>
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Active rooms / WS</div>
-            <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
-              {telemetry
-                ? `${telemetry.activeMemoryRooms} rooms / ${telemetry.connectedWebSockets} ws`
-                : '—'}
-            </div>
+            {!hasLoaded && loading ? (
+              <Skeleton className="mt-2 h-4 w-28" />
+            ) : (
+              <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
+                {telemetry
+                  ? `${telemetry.activeMemoryRooms} rooms / ${telemetry.connectedWebSockets} ws`
+                  : loadError
+                    ? 'Unavailable'
+                    : '—'}
+              </div>
+            )}
           </div>
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Profiles / Rooms</div>
-            <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
-              {telemetry
-                ? `${telemetry.usersCount} users / ${telemetry.totalRoomsCount} rooms`
-                : '—'}
-            </div>
+            {!hasLoaded && loading ? (
+              <Skeleton className="mt-2 h-4 w-28" />
+            ) : (
+              <div className="mt-1 text-sm font-mono font-semibold text-slate-900">
+                {telemetry
+                  ? `${telemetry.usersCount} users / ${telemetry.totalRoomsCount} rooms`
+                  : loadError
+                    ? 'Unavailable'
+                    : '—'}
+              </div>
+            )}
           </div>
           <div className="rounded-2xl glass-panel p-4">
             <div className="text-[11px] text-slate-600">Database</div>
-            <div className="mt-1 text-sm font-mono font-semibold text-emerald-700">
-              {telemetry?.projectRef ? `Supabase (${telemetry.projectRef})` : 'Supabase PG 17'}
-            </div>
-            {telemetry?.supabaseConnected !== undefined && (
-              <div className="mt-0.5 text-[10px] font-mono text-slate-600">
-                {telemetry.supabaseConnected
-                  ? `Connected · ${telemetry.supabaseLatencyMs ?? 0}ms`
-                  : 'Reconnecting...'}
+            {!hasLoaded && loading ? (
+              <div className="mt-2 space-y-1.5">
+                <Skeleton className="h-4 w-32" />
+                <Skeleton className="h-3 w-24" />
               </div>
-            )}
-            {telemetry?.redisMode && (
-              <div className="mt-1 text-[10px] font-mono text-slate-600">
-                Redis:{' '}
-                {telemetry.redisConnected
-                  ? `Connected · ${telemetry.redisLatencyMs ?? 0}ms`
-                  : telemetry.redisMode === 'memory-fallback'
-                    ? 'Memory fallback'
-                    : 'Reconnecting...'}
-              </div>
+            ) : (
+              <>
+                <div className="mt-1 text-sm font-mono font-semibold text-emerald-700">
+                  {telemetry?.projectRef ? `Supabase (${telemetry.projectRef})` : 'Supabase PG 17'}
+                </div>
+                {telemetry?.supabaseConnected !== undefined && (
+                  <div className="mt-0.5 text-[10px] font-mono text-slate-600">
+                    {telemetry.supabaseConnected
+                      ? `Connected · ${telemetry.supabaseLatencyMs ?? 0}ms`
+                      : 'Reconnecting...'}
+                  </div>
+                )}
+                {telemetry?.redisMode && (
+                  <div className="mt-1 text-[10px] font-mono text-slate-600">
+                    Redis:{' '}
+                    {telemetry.redisConnected
+                      ? `Connected · ${telemetry.redisLatencyMs ?? 0}ms`
+                      : telemetry.redisMode === 'memory-fallback'
+                        ? 'Memory fallback'
+                        : 'Reconnecting...'}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

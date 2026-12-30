@@ -1,4 +1,5 @@
 import { Hand, Mic, MicOff, Pin, PinOff, Shield } from 'lucide-react';
+import { LoadingCard } from '@/components/ui/empty-state';
 import type { Participant, StageViewLayout } from '@/types';
 
 interface UsersStageGridProps {
@@ -160,8 +161,11 @@ export function UsersStageGrid({
 
   if (ordered.length === 0) {
     return (
-      <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-600">
-        Waiting for participants to connect...
+      <div className="flex-1 flex items-center justify-center p-6">
+        <LoadingCard
+          label="Waiting for participants..."
+          description="Connecting audio stage"
+        />
       </div>
     );
   }

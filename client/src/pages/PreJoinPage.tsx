@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { LoadingSpinner } from '@/components/ui/empty-state';
 import { AddPeopleDialog } from '@/components/meeting/AddPeopleDialog';
 import { MicErrorBanner } from '@/components/meeting/MicErrorBanner';
 import { updateProfilePreferences, updateRoomPreJoin } from '@/services/api';
@@ -139,6 +140,7 @@ export function PreJoinPage({
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micDevices, setMicDevices] = useState<DeviceOption[]>([]);
   const [speakerDevices, setSpeakerDevices] = useState<DeviceOption[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(true);
   const [selectedMicId, setSelectedMicId] = useState(initialPrefs.defaultMicDeviceId);
   const [selectedSpeakerId, setSelectedSpeakerId] = useState(
     initialPrefs.defaultSpeakerDeviceId
@@ -175,9 +177,13 @@ export function PreJoinPage({
   }, []);
 
   const refreshDevices = useCallback(async () => {
-    const { inputs, outputs } = await listAudioDevices();
-    setMicDevices(inputs);
-    setSpeakerDevices(outputs);
+    try {
+      const { inputs, outputs } = await listAudioDevices();
+      setMicDevices(inputs);
+      setSpeakerDevices(outputs);
+    } finally {
+      setLoadingDevices(false);
+    }
   }, []);
 
   const startMicPreview = useCallback(
@@ -532,10 +538,13 @@ export function PreJoinPage({
                   <select
                     id="prejoin-mic-select"
                     value={selectedMicId}
+                    disabled={loadingDevices}
                     onChange={(e) => setSelectedMicId(e.target.value)}
-                    className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 transition"
+                    className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 disabled:opacity-60 transition"
                   >
-                    <option value="">System default</option>
+                    <option value="">
+                      {loadingDevices ? 'Detecting microphones...' : 'System default'}
+                    </option>
                     {micDevices.map((d) => (
                       <option key={d.deviceId} value={d.deviceId}>
                         {d.label}
@@ -551,10 +560,13 @@ export function PreJoinPage({
                   <select
                     id="prejoin-speaker-select"
                     value={selectedSpeakerId}
+                    disabled={loadingDevices}
                     onChange={(e) => setSelectedSpeakerId(e.target.value)}
-                    className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 transition"
+                    className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 disabled:opacity-60 transition"
                   >
-                    <option value="">System default</option>
+                    <option value="">
+                      {loadingDevices ? 'Detecting speakers...' : 'System default'}
+                    </option>
                     {speakerDevices.map((d) => (
                       <option key={d.deviceId} value={d.deviceId}>
                         {d.label}
@@ -570,9 +582,13 @@ export function PreJoinPage({
                 type="button"
                 disabled={testingSound}
                 onClick={() => void handleTestSound()}
-                className="inline-flex items-center gap-2 rounded-lg glass-btn-secondary disabled:opacity-50 px-3.5 py-2 text-xs font-medium text-slate-900 transition"
+                className="inline-flex items-center gap-2 rounded-lg glass-btn-secondary disabled:opacity-55 px-3.5 py-2 text-xs font-medium text-slate-900 transition"
               >
-                <Volume2 className="h-3.5 w-3.5 text-slate-700" />
+                {testingSound ? (
+                  <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-slate-700" />
+                )}
                 <span>{testingSound ? 'Playing sound...' : 'Test sound'}</span>
               </button>
               <span className="text-[11px] text-slate-600">
@@ -633,8 +649,9 @@ export function PreJoinPage({
                         type="button"
                         disabled={savingTitle}
                         onClick={() => void persistMeetingTitle(meetingTitle)}
-                        className="px-2.5 py-1.5 rounded-lg glass-btn-primary text-white text-[11px] font-medium shrink-0"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg glass-btn-primary disabled:opacity-60 text-white text-[11px] font-medium shrink-0"
                       >
+                        {savingTitle && <LoadingSpinner className="h-3 w-3" />}
                         {savingTitle ? 'Saving...' : 'Save'}
                       </button>
                     )}
@@ -739,8 +756,9 @@ export function PreJoinPage({
                         type="button"
                         disabled={savingJoinedAs}
                         onClick={() => void persistJoinedAsName(draftDisplayName)}
-                        className="px-2.5 py-1.5 rounded-lg glass-btn-primary text-white text-[11px] font-medium shrink-0"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg glass-btn-primary disabled:opacity-60 text-white text-[11px] font-medium shrink-0"
                       >
+                        {savingJoinedAs && <LoadingSpinner className="h-3 w-3" />}
                         {savingJoinedAs ? 'Saving...' : 'Save'}
                       </button>
                       <button
@@ -785,7 +803,8 @@ export function PreJoinPage({
                 disabled={submitting}
                 className="px-5"
               >
-                Join now
+                {submitting && <LoadingSpinner className="h-3.5 w-3.5" />}
+                <span>{submitting ? 'Joining...' : 'Join now'}</span>
               </Button>
             </div>
           </section>

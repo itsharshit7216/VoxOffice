@@ -10,8 +10,10 @@ import {
   Search,
   UserMinus,
   UserPlus,
+  Users,
   Wrench,
 } from 'lucide-react';
+import { EmptyState } from '@/components/ui/empty-state';
 import { effectiveCanUseTools } from '@/lib/permissions';
 import type { RoomRealtimeClient } from '@/services/roomClient';
 import type { Participant, Role, RoomSnapshot } from '@/types';
@@ -70,7 +72,29 @@ export function ParticipantsPanel({
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2">
-        {filtered.map((p) => {
+        {filtered.length === 0 ? (
+          <EmptyState
+            compact
+            icon={query.trim() ? Search : Users}
+            title={query.trim() ? 'No matching participants' : 'No participants yet'}
+            description={
+              query.trim()
+                ? `No one matches "${query.trim()}".`
+                : 'Share the meeting link to invite others.'
+            }
+            action={
+              query.trim() ? (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  className="px-3 py-1 rounded-lg glass-btn-secondary text-[11px] font-medium text-slate-900 transition"
+                >
+                  Clear search
+                </button>
+              ) : undefined
+            }
+          />
+        ) : filtered.map((p) => {
           const isMe = p.id === self.id;
           const isActivePresenter = room.presenter.presenterId === p.id;
           const canManageTarget =

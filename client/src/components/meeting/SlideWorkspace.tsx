@@ -15,6 +15,7 @@ import {
   Lock,
   Minus,
   Plus,
+  Presentation,
   Printer,
   Radio,
   Sparkles,
@@ -23,6 +24,7 @@ import {
   Trash2,
   Type,
 } from 'lucide-react';
+import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
 import { downloadRoomExport, importPptxFile } from '@/services/api';
 import {
   addSlideElementInYDoc,
@@ -80,6 +82,7 @@ export function SlideWorkspace({
   const [editingElId, setEditingElId] = useState<string | null>(null);
   const [laserMode, setLaserMode] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [remoteSelections, setRemoteSelections] = useState<
     Record<string, { name: string; color: string; slideId: string; elementId: string }>
   >({});
@@ -409,6 +412,17 @@ export function SlideWorkspace({
     }
   };
 
+  const handleExportPptx = async () => {
+    setExporting(true);
+    try {
+      await downloadRoomExport(roomCode, 'pptx', token);
+    } catch (err) {
+      onNotice('error', err instanceof Error ? err.message : 'Failed to export .pptx');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!laserMode || !activeSlide) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -544,19 +558,28 @@ export function SlideWorkspace({
               type="button"
               disabled={importing}
               onClick={() => pptxFileInputRef.current?.click()}
-              className="px-2.5 py-1 rounded-md glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
+              className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
             >
-              <FileUp className="h-3.5 w-3.5 text-slate-600" />
+              {importing ? (
+                <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+              ) : (
+                <FileUp className="h-3.5 w-3.5 text-slate-600" />
+              )}
               {importing ? 'Parsing...' : 'Import .pptx'}
             </button>
           )}
           <button
             type="button"
-            onClick={() => void downloadRoomExport(roomCode, 'pptx', token)}
-            className="px-2.5 py-1 rounded-md glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
+            disabled={exporting}
+            onClick={() => void handleExportPptx()}
+            className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
           >
-            <Download className="h-3.5 w-3.5 text-slate-600" />
-            Export .pptx
+            {exporting ? (
+              <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+            ) : (
+              <Download className="h-3.5 w-3.5 text-slate-600" />
+            )}
+            {exporting ? 'Exporting...' : 'Export .pptx'}
           </button>
           <button
             type="button"
@@ -847,7 +870,32 @@ export function SlideWorkspace({
             }}
             className="flex-1 flex items-center justify-center p-5 overflow-hidden bg-transparent"
           >
-            {activeSlide && (
+            {!activeSlide ? (
+              <EmptyState
+                icon={Presentation}
+                title="No slides yet"
+                description={
+                  canEdit
+                    ? 'Create your first slide or import a .pptx deck to start collaborating.'
+                    : 'Waiting for the presenter to add slides.'
+                }
+                action={
+                  canEdit ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        createSlideInYDoc(client.slidesYdoc);
+                        selectSlide(0);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add first slide
+                    </button>
+                  ) : undefined
+                }
+              />
+            ) : (
               <div
                 style={{ width: SLIDE_W * scale, height: SLIDE_H * scale }}
                 className="print-area relative rounded-xl overflow-hidden glass-panel shrink-0"

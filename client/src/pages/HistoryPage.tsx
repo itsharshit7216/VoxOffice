@@ -1,15 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertCircle,
   BookmarkCheck,
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   FileText,
+  Filter,
+  Plus,
   Presentation,
   RefreshCw,
 } from 'lucide-react';
+import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
+import { Skeleton } from '@/components/ui/skeleton';
 import {
   downloadRoomExport,
   fetchMeetingHistory,
@@ -27,10 +33,15 @@ export function HistoryPage() {
   const [fileItems, setFileItems] = useState<WorkspaceFileEntry[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'ENDED'>('ALL');
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [hist, files] = await Promise.all([
         fetchMeetingHistory(),
@@ -38,10 +49,28 @@ export function HistoryPage() {
       ]);
       setHistoryItems(hist);
       setFileItems(files);
-    } catch {
-      // ignore background refresh error
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Unable to load meeting history.'
+      );
     } finally {
       setLoading(false);
+      setHasLoaded(true);
+    }
+  };
+
+  const handleExport = async (code: string, format: 'docx' | 'pptx') => {
+    const key = `${code}:${format}`;
+    setExportError(null);
+    setExportingKey(key);
+    try {
+      await downloadRoomExport(code, format);
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : `Failed to export .${format} file.`
+      );
+    } finally {
+      setExportingKey(null);
     }
   };
 
@@ -110,6 +139,38 @@ export function HistoryPage() {
       </header>
 
       <div className="max-w-5xl w-full mx-auto p-6 space-y-6">
+        {exportError && (
+          <div className="rounded-xl border border-rose-500/35 bg-rose-500/15 backdrop-blur-md px-4 py-2.5 text-xs text-rose-800 flex items-center justify-between gap-3">
+            <span className="flex items-center gap-2 font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-700" />
+              {exportError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setExportError(null)}
+              className="text-[11px] font-semibold text-rose-700 hover:text-rose-950 transition"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {loadError && unifiedRows.length > 0 && (
+          <div className="rounded-xl border border-rose-500/35 bg-rose-500/15 backdrop-blur-md px-4 py-2.5 text-xs text-rose-800 flex items-center justify-between gap-3">
+            <span className="flex items-center gap-2 font-medium">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-700" />
+              {loadError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="shrink-0 px-2.5 py-1 rounded-lg glass-btn-secondary text-[11px] font-medium text-slate-900 transition"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
         {/* Saved Files, Archive & Decisions */}
         <section className="rounded-2xl glass-panel overflow-hidden">
           <div className="px-4 py-3 border-b border-white/30 flex flex-wrap items-center justify-between gap-3">
@@ -134,10 +195,75 @@ export function HistoryPage() {
             </div>
           </div>
 
-          {filteredRows.length === 0 ? (
-            <div className="p-10 text-center text-xs text-slate-600">
-              No meeting history or saved documents recorded yet.
+          {!hasLoaded && loading ? (
+            <div className="divide-y divide-white/25" aria-busy="true" aria-label="Loading meeting history">
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <Skeleton className="h-4 w-4 rounded shrink-0" />
+                    <div className="space-y-2 flex-1 max-w-md">
+                      <div className="flex items-center gap-2">
+                        <Skeleton className="h-4 w-44" />
+                        <Skeleton className="h-4 w-16" />
+                        <Skeleton className="h-4 w-14" />
+                      </div>
+                      <Skeleton className="h-3 w-56" />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Skeleton className="h-7 w-16 rounded-lg" />
+                    <Skeleton className="h-7 w-16 rounded-lg" />
+                  </div>
+                </div>
+              ))}
             </div>
+          ) : loadError && unifiedRows.length === 0 ? (
+            <EmptyState
+              icon={AlertCircle}
+              tone="error"
+              title="Could not load meeting history"
+              description={loadError}
+              action={
+                <button
+                  type="button"
+                  onClick={() => void load()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
+                </button>
+              }
+            />
+          ) : unifiedRows.length === 0 ? (
+            <EmptyState
+              icon={Clock}
+              title="No meeting history yet"
+              description="Meetings you host or join, along with saved documents, decisions, and audit logs, will appear here."
+              action={
+                <Link
+                  to="/"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Start a meeting
+                </Link>
+              }
+            />
+          ) : filteredRows.length === 0 ? (
+            <EmptyState
+              icon={Filter}
+              title={statusFilter === 'ACTIVE' ? 'No active meetings' : 'No ended meetings'}
+              description={`No meetings match the ${statusFilter.toLowerCase()} filter right now.`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('ALL')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg glass-btn-secondary text-slate-900 text-xs font-medium transition"
+                >
+                  Show all meetings
+                </button>
+              }
+            />
           ) : (
             <div className="divide-y divide-white/25">
               {filteredRows.map((item) => {
@@ -188,22 +314,36 @@ export function HistoryPage() {
                       >
                         <button
                           type="button"
-                          onClick={() => void downloadRoomExport(item.code, 'docx')}
-                          className="px-2.5 py-1.5 rounded-lg glass-btn-secondary text-xs text-slate-900 font-medium flex items-center gap-1.5 transition"
+                          disabled={exportingKey === `${item.code}:docx`}
+                          onClick={() => void handleExport(item.code, 'docx')}
+                          className="px-2.5 py-1.5 rounded-lg glass-btn-secondary disabled:opacity-55 text-xs text-slate-900 font-medium flex items-center gap-1.5 transition"
                         >
-                          <FileText className="h-3.5 w-3.5 text-slate-600" />
+                          {exportingKey === `${item.code}:docx` ? (
+                            <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 text-slate-600" />
+                          )}
                           .docx
-                          <Download className="h-3 w-3 text-slate-600" />
+                          {exportingKey !== `${item.code}:docx` && (
+                            <Download className="h-3 w-3 text-slate-600" />
+                          )}
                         </button>
 
                         <button
                           type="button"
-                          onClick={() => void downloadRoomExport(item.code, 'pptx')}
-                          className="px-2.5 py-1.5 rounded-lg glass-btn-secondary text-xs text-slate-900 font-medium flex items-center gap-1.5 transition"
+                          disabled={exportingKey === `${item.code}:pptx`}
+                          onClick={() => void handleExport(item.code, 'pptx')}
+                          className="px-2.5 py-1.5 rounded-lg glass-btn-secondary disabled:opacity-55 text-xs text-slate-900 font-medium flex items-center gap-1.5 transition"
                         >
-                          <Presentation className="h-3.5 w-3.5 text-slate-600" />
+                          {exportingKey === `${item.code}:pptx` ? (
+                            <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+                          ) : (
+                            <Presentation className="h-3.5 w-3.5 text-slate-600" />
+                          )}
                           .pptx
-                          <Download className="h-3 w-3 text-slate-600" />
+                          {exportingKey !== `${item.code}:pptx` && (
+                            <Download className="h-3 w-3 text-slate-600" />
+                          )}
                         </button>
 
                         {item.status === 'ACTIVE' && (
@@ -226,7 +366,9 @@ export function HistoryPage() {
                             Official decisions ({item.decisions.length})
                           </div>
                           {item.decisions.length === 0 ? (
-                            <p className="text-xs text-slate-600">No decisions pinned.</p>
+                            <div className="rounded-lg glass-subpanel px-3 py-2 text-[11px] text-slate-600">
+                              No decisions pinned in this meeting.
+                            </div>
                           ) : (
                             item.decisions.map((d) => (
                               <div
@@ -247,7 +389,9 @@ export function HistoryPage() {
                             Host audit log
                           </div>
                           {item.auditLogs.length === 0 ? (
-                            <p className="text-xs text-slate-600">No host events recorded.</p>
+                            <div className="rounded-lg glass-subpanel px-3 py-2 text-[11px] text-slate-600">
+                              No host events recorded.
+                            </div>
                           ) : (
                             <div className="max-h-40 overflow-y-auto space-y-1">
                               {item.auditLogs.map((log) => (

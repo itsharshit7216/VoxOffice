@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
+import { LoadingSpinner } from '@/components/ui/empty-state';
 import { updateProfilePreferences } from '@/services/api';
 import { getAudioPreferences, saveAudioPreferences } from '@/services/audioPrefs';
 import type { AudioDeviceInfo } from '@/services/voiceEngine';
@@ -395,9 +396,10 @@ export function MeetingModals({
               <button
                 type="submit"
                 disabled={savingSettings}
-                className="px-4 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium"
+                className="px-4 py-1.5 rounded-lg glass-btn-primary disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5"
               >
-                {savingSettings ? 'Saving...' : 'Save settings'}
+                {savingSettings && <LoadingSpinner className="h-3.5 w-3.5" />}
+                <span>{savingSettings ? 'Saving...' : 'Save settings'}</span>
               </button>
             </div>
           </form>

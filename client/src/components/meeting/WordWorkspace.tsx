@@ -33,6 +33,7 @@ import {
   Underline as UnderlineIcon,
   Undo2,
 } from 'lucide-react';
+import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { downloadRoomExport, importDocxFile } from '@/services/api';
 import type { RoomRealtimeClient } from '@/services/roomClient';
 
@@ -62,6 +63,7 @@ export function WordWorkspace({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [wordCount, setWordCount] = useState(0);
   const [activeCoEditors, setActiveCoEditors] = useState<Array<{ name: string; color: string }>>([]);
 
@@ -169,10 +171,24 @@ export function WordWorkspace({
     reader.readAsDataURL(file);
   };
 
+  const handleExportDocx = async () => {
+    setExporting(true);
+    try {
+      await downloadRoomExport(roomCode, 'docx', token);
+    } catch (err) {
+      onNotice('error', err instanceof Error ? err.message : 'Failed to export .docx');
+    } finally {
+      setExporting(false);
+    }
+  };
+
   if (!editor) {
     return (
-      <div className="flex-1 flex items-center justify-center text-slate-600 text-xs">
-        Loading document...
+      <div className="flex-1 flex items-center justify-center p-6">
+        <LoadingCard
+          label="Loading document editor..."
+          description="Synchronizing collaborative content"
+        />
       </div>
     );
   }
@@ -380,19 +396,28 @@ export function WordWorkspace({
               type="button"
               disabled={importing}
               onClick={() => fileInputRef.current?.click()}
-              className="px-2.5 py-1 rounded-md glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
+              className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
             >
-              <FileUp className="h-3.5 w-3.5 text-slate-600" />
+              {importing ? (
+                <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+              ) : (
+                <FileUp className="h-3.5 w-3.5 text-slate-600" />
+              )}
               {importing ? 'Importing...' : 'Import .docx'}
             </button>
           )}
           <button
             type="button"
-            onClick={() => void downloadRoomExport(roomCode, 'docx', token)}
-            className="px-2.5 py-1 rounded-md glass-btn-secondary text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
+            disabled={exporting}
+            onClick={() => void handleExportDocx()}
+            className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
           >
-            <Download className="h-3.5 w-3.5 text-slate-600" />
-            Export .docx
+            {exporting ? (
+              <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
+            ) : (
+              <Download className="h-3.5 w-3.5 text-slate-600" />
+            )}
+            {exporting ? 'Exporting...' : 'Export .docx'}
           </button>
           <button
             type="button"

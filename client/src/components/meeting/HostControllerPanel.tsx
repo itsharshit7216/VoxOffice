@@ -131,15 +131,24 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
         </div>
 
         <div className="space-y-1.5">
-          <div className="text-[11px] font-semibold text-slate-600">Audit log</div>
-          {room.auditLogs.slice(0, 12).map((log) => (
-            <div key={log.id} className="text-[11px] border-l border-white/40 pl-2.5 py-0.5">
-              <div className="font-medium text-slate-900">{log.action.replace(/_/g, ' ')}</div>
-              <div className="text-slate-600">
-                {log.actorName} {log.details ? `· ${log.details}` : ''}
-              </div>
+          <div className="text-[11px] font-semibold text-slate-600 flex items-center gap-1.5">
+            <History className="h-3 w-3 text-slate-500" />
+            Audit log
+          </div>
+          {room.auditLogs.length === 0 ? (
+            <div className="text-[11px] text-slate-600 rounded-lg glass-subpanel px-3 py-2">
+              No host events recorded yet.
             </div>
-          ))}
+          ) : (
+            room.auditLogs.slice(0, 12).map((log) => (
+              <div key={log.id} className="text-[11px] border-l border-white/40 pl-2.5 py-0.5">
+                <div className="font-medium text-slate-900">{log.action.replace(/_/g, ' ')}</div>
+                <div className="text-slate-600">
+                  {log.actorName} {log.details ? `· ${log.details}` : ''}
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
     );
@@ -165,8 +174,9 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
           )}
         </div>
         {room.waitingRoom.length === 0 ? (
-          <div className="text-[11px] text-slate-600 rounded-lg glass-subpanel px-3 py-2">
-            Empty
+          <div className="text-[11px] text-slate-600 rounded-lg glass-subpanel px-3 py-2.5 flex items-center gap-2">
+            <UserCheck className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+            <span>No one waiting right now.</span>
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -220,8 +230,9 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
           Speaker queue ({raisedHands.length})
         </div>
         {raisedHands.length === 0 ? (
-          <div className="text-[11px] text-slate-600 rounded-lg glass-subpanel px-3 py-2">
-            No raised hands
+          <div className="text-[11px] text-slate-600 rounded-lg glass-subpanel px-3 py-2.5 flex items-center gap-2">
+            <Hand className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+            <span>No raised hands.</span>
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -333,7 +344,7 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
           onChange={(v) => client.updatePolicies({ allowParticipantTools: v })}
         />
         {manageableMembers.length === 0 ? (
-          <div className="text-[11px] text-slate-600 px-1">
+          <div className="text-[11px] text-slate-600 rounded-lg bg-white/10 px-2.5 py-2">
             No other participants yet.
           </div>
         ) : (
@@ -454,16 +465,23 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
         <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
           <History className="h-3.5 w-3.5 text-slate-600" /> Audit log
         </div>
-        <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-          {room.auditLogs.map((log) => (
-            <div key={log.id} className="text-[11px] border-l border-white/40 pl-2 py-0.5">
-              <div className="font-medium text-slate-900">{log.action.replace(/_/g, ' ')}</div>
-              <div className="text-slate-600">
-                {log.actorName} {log.details ? `· ${log.details}` : ''}
+        {room.auditLogs.length === 0 ? (
+          <div className="text-[11px] text-slate-600 rounded-lg glass-subpanel px-3 py-2.5 flex items-center gap-2">
+            <History className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+            <span>No host events recorded yet.</span>
+          </div>
+        ) : (
+          <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+            {room.auditLogs.map((log) => (
+              <div key={log.id} className="text-[11px] border-l border-white/40 pl-2 py-0.5">
+                <div className="font-medium text-slate-900">{log.action.replace(/_/g, ' ')}</div>
+                <div className="text-slate-600">
+                  {log.actorName} {log.details ? `· ${log.details}` : ''}
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {isHost && (

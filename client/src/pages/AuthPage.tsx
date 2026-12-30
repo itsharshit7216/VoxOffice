@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, KeyRound, Mail, Radio, ShieldCheck } from 'lucide-react';
+import { LoadingSpinner } from '@/components/ui/empty-state';
 import {
   loginUser,
   registerUser,
@@ -416,9 +417,10 @@ export function AuthPage({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 transition disabled:opacity-50"
+                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 inline-flex items-center justify-center gap-2 transition disabled:opacity-55"
               >
-                {submitting ? 'Please wait...' : 'Continue'}
+                {submitting && <LoadingSpinner className="h-4 w-4" />}
+                <span>{submitting ? 'Please wait...' : 'Continue'}</span>
               </button>
             </form>
           )}
@@ -455,9 +457,10 @@ export function AuthPage({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 transition disabled:opacity-50"
+                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 inline-flex items-center justify-center gap-2 transition disabled:opacity-55"
               >
-                {submitting ? 'Please wait...' : 'Create account'}
+                {submitting && <LoadingSpinner className="h-4 w-4" />}
+                <span>{submitting ? 'Please wait...' : 'Create account'}</span>
               </button>
             </form>
           )}
@@ -508,9 +511,10 @@ export function AuthPage({
               <button
                 type="submit"
                 disabled={submitting || otpCode.length < 6}
-                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 transition disabled:opacity-50"
+                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 inline-flex items-center justify-center gap-2 transition disabled:opacity-55"
               >
-                {submitting ? 'Verifying...' : 'Verify & Continue'}
+                {submitting && <LoadingSpinner className="h-4 w-4" />}
+                <span>{submitting ? 'Verifying...' : 'Verify & Continue'}</span>
               </button>
 
               <div className="flex items-center justify-between text-xs pt-1">
@@ -555,9 +559,10 @@ export function AuthPage({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 transition disabled:opacity-50"
+                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 inline-flex items-center justify-center gap-2 transition disabled:opacity-55"
               >
-                {submitting ? 'Sending...' : 'Send Reset Code'}
+                {submitting && <LoadingSpinner className="h-4 w-4" />}
+                <span>{submitting ? 'Sending...' : 'Send Reset Code'}</span>
               </button>
             </form>
           )}
@@ -593,9 +598,10 @@ export function AuthPage({
               <button
                 type="submit"
                 disabled={submitting || otpCode.length < 6}
-                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 transition disabled:opacity-50"
+                className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 inline-flex items-center justify-center gap-2 transition disabled:opacity-55"
               >
-                {submitting ? 'Verifying...' : 'Verify Code'}
+                {submitting && <LoadingSpinner className="h-4 w-4" />}
+                <span>{submitting ? 'Verifying...' : 'Verify Code'}</span>
               </button>
 
               <div className="flex items-center justify-between text-xs pt-1">
@@ -665,9 +671,10 @@ export function AuthPage({
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 transition disabled:opacity-50"
+                  className="w-full rounded-lg glass-btn-primary font-medium text-sm py-2 inline-flex items-center justify-center gap-2 transition disabled:opacity-55"
                 >
-                  {submitting ? 'Updating...' : 'Update Password'}
+                  {submitting && <LoadingSpinner className="h-4 w-4" />}
+                  <span>{submitting ? 'Updating...' : 'Update Password'}</span>
                 </button>
 
                 <div className="text-center pt-1">
@@ -697,8 +704,9 @@ export function AuthPage({
           )}
 
           {mode === 'confirm-link' && (
-            <div className="mt-5 py-4 text-center text-xs text-slate-600">
-              Validating your verification token...
+            <div className="mt-5 py-4 flex items-center justify-center gap-2 text-xs text-slate-700">
+              <LoadingSpinner className="h-4 w-4 text-[#7c5dfa]" />
+              <span>Validating your verification token...</span>
             </div>
           )}
 

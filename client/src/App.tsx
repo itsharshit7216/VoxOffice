@@ -11,6 +11,7 @@ import {
 import { RotateCcw, Shield, X } from 'lucide-react';
 import { AppSidebar } from '@/components/layout/AppSidebar';
 import { MeetingRoom } from '@/components/meeting/MeetingRoom';
+import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import {
   SidebarInset,
   SidebarProvider,
@@ -204,7 +205,12 @@ function WaitingRoomScreen({
           <h2 className="text-sm font-semibold text-slate-900">{waiting.roomTitle}</h2>
           <p className="text-xs font-mono text-slate-600 mt-0.5">{waiting.roomCode}</p>
         </div>
-        <p className="text-xs text-slate-600">{denied || 'Waiting for host admission...'}</p>
+        <p className="text-xs text-slate-600 inline-flex items-center justify-center gap-2">
+          {!denied && <LoadingSpinner className="h-3.5 w-3.5 text-[#7c5dfa]" />}
+          <span className={denied ? 'text-rose-700 font-medium' : undefined}>
+            {denied || 'Waiting for host admission...'}
+          </span>
+        </p>
         <button
           type="button"
           onClick={onCancel}
@@ -243,6 +249,7 @@ function RoomRouteView({
   const [passcode, setPasscode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [submittingPasscode, setSubmittingPasscode] = useState(false);
   const [joinedRoomCode, setJoinedRoomCode] = useState<string | null>(null);
 
   useEffect(() => {
@@ -311,6 +318,7 @@ function RoomRouteView({
   const submitPasscode = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setSubmittingPasscode(true);
     try {
       const res = await joinMeetingRoom({ code: cleanCode, passcode });
       if (res.status === 'WAITING') {
@@ -331,15 +339,18 @@ function RoomRouteView({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid passcode');
+    } finally {
+      setSubmittingPasscode(false);
     }
   };
 
   if (loading) {
     return (
-      <div className="flex-1 flex items-center justify-center">
-        <span className="rounded-xl glass-panel px-4 py-2 text-xs font-medium text-slate-900">
-          Connecting to {cleanCode}...
-        </span>
+      <div className="flex-1 flex items-center justify-center p-6">
+        <LoadingCard
+          label={`Connecting to ${cleanCode}...`}
+          description="Verifying your meeting session"
+        />
       </div>
     );
   }
@@ -376,9 +387,11 @@ function RoomRouteView({
           />
           <button
             type="submit"
-            className="w-full py-2 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
+            disabled={submittingPasscode}
+            className="w-full py-2 rounded-lg glass-btn-primary disabled:opacity-55 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition"
           >
-            Join
+            {submittingPasscode && <LoadingSpinner className="h-3.5 w-3.5" />}
+            <span>{submittingPasscode ? 'Joining...' : 'Join'}</span>
           </button>
         </form>
       </div>
@@ -644,10 +657,11 @@ export default function App() {
 
   if (checkingAuth) {
     return (
-      <div className="min-h-screen bg-transparent flex items-center justify-center">
-        <span className="rounded-xl glass-panel px-4 py-2 text-xs font-medium text-slate-900">
-          Loading...
-        </span>
+      <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
+        <LoadingCard
+          label="Loading VoxBoard..."
+          description="Checking your session"
+        />
       </div>
     );
   }

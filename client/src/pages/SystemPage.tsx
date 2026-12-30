@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Mic, Play, Plus, Trash2 } from 'lucide-react';
+import { AlertCircle, Check, Mic, Play, Plus, RefreshCw, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { MicErrorBanner } from '@/components/meeting/MicErrorBanner';
+import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
+import { Skeleton } from '@/components/ui/skeleton';
 import {
   createHostPreset,
   createMeetingRoom,
@@ -43,6 +45,7 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
   // Audio & Controls state
   const [prefs, setPrefs] = useState(getAudioPreferences);
   const [devices, setDevices] = useState<AudioDeviceOption[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState(true);
   const [permission, setPermission] = useState<MicPermissionState>('unknown');
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(0);
@@ -56,6 +59,11 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
 
   // Host Presets state
   const [presets, setPresets] = useState<HostPreset[]>([]);
+  const [loadingPresets, setLoadingPresets] = useState(true);
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
+  const [presetsLoadError, setPresetsLoadError] = useState<string | null>(null);
+  const [launchingPresetId, setLaunchingPresetId] = useState<string | null>(null);
+  const [deletingPresetId, setDeletingPresetId] = useState<string | null>(null);
   const [presetName, setPresetName] = useState('');
   const [workspace, setWorkspace] = useState<WorkspaceTab>('slides');
   const [policies, setPolicies] = useState<RoomPolicies>(DEFAULT_POLICIES);
@@ -80,15 +88,25 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
   };
 
   const loadPresets = async () => {
+    setLoadingPresets(true);
+    setPresetsLoadError(null);
     try {
       setPresets(await fetchHostPresets());
-    } catch {
-      // ignore background fetch error
+    } catch (err) {
+      setPresetsLoadError(
+        err instanceof Error ? err.message : 'Unable to load saved host presets.'
+      );
+    } finally {
+      setLoadingPresets(false);
+      setPresetsLoaded(true);
     }
   };
 
   useEffect(() => {
-    void listAudioDevices().then(({ inputs }) => setDevices(inputs));
+    setLoadingDevices(true);
+    void listAudioDevices()
+      .then(({ inputs }) => setDevices(inputs))
+      .finally(() => setLoadingDevices(false));
     void queryMicPermission().then(setPermission);
     void loadPresets();
 
@@ -207,6 +225,7 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
 
   const handleLaunchPreset = async (pr: HostPreset) => {
     setPresetError(null);
+    setLaunchingPresetId(pr.id);
     try {
       const created = await createMeetingRoom({
         title: pr.name,
@@ -216,16 +235,21 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
       onEnteredRoom(created);
     } catch (err) {
       setPresetError(err instanceof Error ? err.message : 'Failed to launch preset room');
+    } finally {
+      setLaunchingPresetId(null);
     }
   };
 
   const handleDeletePreset = async (id: string) => {
     setPresetError(null);
+    setDeletingPresetId(id);
     try {
       await deleteHostPreset(id);
       setPresets((prev) => prev.filter((p) => p.id !== id));
     } catch (err) {
       setPresetError(err instanceof Error ? err.message : 'Failed to delete preset');
+    } finally {
+      setDeletingPresetId(null);
     }
   };
 
@@ -280,15 +304,23 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
                   onChange={(e) =>
                     setPrefs((p) => ({ ...p, defaultMicDeviceId: e.target.value }))
                   }
-                  className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 transition"
+                  disabled={loadingDevices}
+                  className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 disabled:opacity-60 transition"
                 >
-                  <option value="">System default</option>
+                  <option value="">
+                    {loadingDevices ? 'Detecting microphones...' : 'System default'}
+                  </option>
                   {devices.map((d) => (
                     <option key={d.deviceId} value={d.deviceId}>
                       {d.label}
                     </option>
                   ))}
                 </select>
+                {!loadingDevices && devices.length === 0 && (
+                  <p className="mt-1 text-[11px] text-slate-600">
+                    No microphones detected yet. Using system default.
+                  </p>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -342,14 +374,16 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
                 type="button"
                 disabled={savingPrefs}
                 onClick={() => void handleSavePrefs()}
-                className="shrink-0 px-4 py-2 rounded-lg glass-btn-primary text-white text-xs font-medium flex items-center justify-center gap-1.5 transition"
+                className="shrink-0 px-4 py-2 rounded-lg glass-btn-primary disabled:opacity-60 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition"
               >
                 {saved ? (
                   <>
                     <Check className="h-3.5 w-3.5" /> Saved to Supabase
                   </>
                 ) : savingPrefs ? (
-                  'Saving...'
+                  <>
+                    <LoadingSpinner className="h-3.5 w-3.5" /> Saving...
+                  </>
                 ) : (
                   'Save preferences'
                 )}
@@ -419,68 +453,160 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
             <button
               type="submit"
               disabled={savingPreset}
-              className="w-full rounded-lg glass-btn-primary text-white text-xs font-medium py-2 flex items-center justify-center gap-1.5 transition"
+              className="w-full rounded-lg glass-btn-primary disabled:opacity-60 text-white text-xs font-medium py-2 flex items-center justify-center gap-1.5 transition"
             >
-              <Plus className="h-3.5 w-3.5" /> Save preset
+              {savingPreset ? (
+                <>
+                  <LoadingSpinner className="h-3.5 w-3.5" /> Saving preset...
+                </>
+              ) : (
+                <>
+                  <Plus className="h-3.5 w-3.5" /> Save preset
+                </>
+              )}
             </button>
           </form>
 
           <div className="lg:col-span-7 rounded-2xl glass-panel overflow-hidden">
-            <div className="px-4 py-3 border-b border-white/30 text-xs font-semibold text-slate-900">
-              Saved host presets ({presets.length})
+            <div className="px-4 py-3 border-b border-white/30 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-900">
+                Saved host presets ({presetsLoaded ? presets.length : '—'})
+              </span>
+              {presetsLoaded && (
+                <button
+                  type="button"
+                  disabled={loadingPresets}
+                  onClick={() => void loadPresets()}
+                  className="text-[11px] font-medium text-slate-600 hover:text-slate-950 flex items-center gap-1 transition"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingPresets ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              )}
             </div>
-            {presets.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-600">
-                No saved presets yet.
+
+            {presetsLoadError && presets.length > 0 && (
+              <div className="px-4 py-2.5 border-b border-rose-500/25 bg-rose-500/12 text-xs text-rose-800 flex items-center justify-between gap-2">
+                <span className="truncate">{presetsLoadError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadPresets()}
+                  className="shrink-0 text-[11px] font-semibold text-rose-700 hover:text-rose-950"
+                >
+                  Retry
+                </button>
               </div>
-            ) : (
-              <div className="divide-y divide-white/25">
-                {presets.map((pr) => (
-                  <div
-                    key={pr.id}
-                    className="p-4 flex items-center justify-between gap-4 hover:bg-white/20 transition"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="text-sm font-medium text-slate-900 truncate">{pr.name}</div>
-                      <div className="flex flex-wrap gap-1.5 text-[10px] text-slate-700">
-                        <span className="px-1.5 py-0.5 rounded glass-subpanel uppercase">
-                          {pr.initialWorkspace}
-                        </span>
-                        {pr.policies.waitingRoomEnabled && (
-                          <span className="px-1.5 py-0.5 rounded glass-subpanel">
-                            Waiting room
-                          </span>
-                        )}
-                        {!pr.policies.allowSelfUnmute && (
-                          <span className="px-1.5 py-0.5 rounded glass-subpanel">
-                            Mic lockdown
-                          </span>
-                        )}
-                        {pr.policies.lockFreeRoam && (
-                          <span className="px-1.5 py-0.5 rounded glass-subpanel">
-                            Follow locked
-                          </span>
-                        )}
+            )}
+
+            {!presetsLoaded && loadingPresets ? (
+              <div className="divide-y divide-white/25" aria-busy="true" aria-label="Loading host presets">
+                {[0, 1, 2].map((idx) => (
+                  <div key={idx} className="p-4 flex items-center justify-between gap-4">
+                    <div className="space-y-2 flex-1 min-w-0">
+                      <Skeleton className="h-4 w-40" />
+                      <div className="flex gap-1.5">
+                        <Skeleton className="h-4 w-14" />
+                        <Skeleton className="h-4 w-20" />
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleLaunchPreset(pr)}
-                        className="px-3 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium flex items-center gap-1 transition"
-                      >
-                        <Play className="h-3 w-3" /> Launch
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeletePreset(pr.id)}
-                        className="p-1.5 rounded-lg glass-btn-secondary text-slate-600 hover:bg-rose-500/15 hover:text-rose-700 hover:border-rose-400/40 transition"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      <Skeleton className="h-7 w-20 rounded-lg" />
+                      <Skeleton className="h-7 w-7 rounded-lg" />
                     </div>
                   </div>
                 ))}
+              </div>
+            ) : presetsLoadError && presets.length === 0 ? (
+              <EmptyState
+                icon={AlertCircle}
+                tone="error"
+                title="Could not load host presets"
+                description={presetsLoadError}
+                action={
+                  <button
+                    type="button"
+                    onClick={() => void loadPresets()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Retry
+                  </button>
+                }
+              />
+            ) : presets.length === 0 ? (
+              <EmptyState
+                icon={SlidersHorizontal}
+                title="No saved presets yet"
+                description="Save a reusable policy template on the left to launch configured meeting rooms in one click."
+              />
+            ) : (
+              <div className="divide-y divide-white/25">
+                {presets.map((pr) => {
+                  const isLaunching = launchingPresetId === pr.id;
+                  const isDeleting = deletingPresetId === pr.id;
+                  const rowBusy = isLaunching || isDeleting || launchingPresetId !== null;
+                  return (
+                    <div
+                      key={pr.id}
+                      className="p-4 flex items-center justify-between gap-4 hover:bg-white/20 transition"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-sm font-medium text-slate-900 truncate">{pr.name}</div>
+                        <div className="flex flex-wrap gap-1.5 text-[10px] text-slate-700">
+                          <span className="px-1.5 py-0.5 rounded glass-subpanel uppercase">
+                            {pr.initialWorkspace}
+                          </span>
+                          {pr.policies.waitingRoomEnabled && (
+                            <span className="px-1.5 py-0.5 rounded glass-subpanel">
+                              Waiting room
+                            </span>
+                          )}
+                          {!pr.policies.allowSelfUnmute && (
+                            <span className="px-1.5 py-0.5 rounded glass-subpanel">
+                              Mic lockdown
+                            </span>
+                          )}
+                          {pr.policies.lockFreeRoam && (
+                            <span className="px-1.5 py-0.5 rounded glass-subpanel">
+                              Follow locked
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={rowBusy}
+                          onClick={() => void handleLaunchPreset(pr)}
+                          className="px-3 py-1.5 rounded-lg glass-btn-primary disabled:opacity-55 text-white text-xs font-medium flex items-center gap-1 transition"
+                        >
+                          {isLaunching ? (
+                            <>
+                              <LoadingSpinner className="h-3 w-3" /> Launching...
+                            </>
+                          ) : (
+                            <>
+                              <Play className="h-3 w-3" /> Launch
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDeleting || isLaunching}
+                          aria-label={`Delete preset ${pr.name}`}
+                          onClick={() => void handleDeletePreset(pr.id)}
+                          className="p-1.5 rounded-lg glass-btn-secondary disabled:opacity-50 text-slate-600 hover:bg-rose-500/15 hover:text-rose-700 hover:border-rose-400/40 transition"
+                        >
+                          {isDeleting ? (
+                            <LoadingSpinner className="h-3.5 w-3.5" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
