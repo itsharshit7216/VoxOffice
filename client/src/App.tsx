@@ -476,13 +476,15 @@ function AuthenticatedShell({
   const [recentMeeting, setRecentMeeting] = useState<RecentMeetingInfo | null>(
     () => loadRecentLeftMeeting()
   );
+  const [startingMeeting, setStartingMeeting] = useState(false);
 
   const inRoom = location.pathname.startsWith('/room/');
-  const [sidebarOpen, setSidebarOpen] = useState(() => !inRoom);
+  const hideNavigation = inRoom || Boolean(waiting) || startingMeeting;
+  const [sidebarOpen, setSidebarOpen] = useState(() => !hideNavigation);
 
   useEffect(() => {
-    setSidebarOpen(!inRoom);
-  }, [inRoom]);
+    setSidebarOpen(!hideNavigation);
+  }, [hideNavigation]);
 
   const handleSessionReady = useCallback((session: ActiveRoomSession) => {
     sessionStorage.setItem(getRoomTokenKey(session.room.code), session.token);
@@ -521,14 +523,18 @@ function AuthenticatedShell({
 
   return (
     <SidebarProvider open={sidebarOpen} onOpenChange={setSidebarOpen}>
-      <AppSidebar
-        user={user}
-        onSignOut={onSignOut}
-      />
+      {!hideNavigation && (
+        <AppSidebar
+          user={user}
+          onSignOut={onSignOut}
+        />
+      )}
       <SidebarInset>
-        <div className="no-print absolute top-2.5 left-3 z-30 md:hidden">
-          <SidebarTrigger className="h-9 w-9 rounded-lg glass-btn-secondary text-slate-800 hover:text-slate-950" />
-        </div>
+        {!hideNavigation && (
+          <div className="no-print absolute top-2.5 left-3 z-30 md:hidden">
+            <SidebarTrigger className="h-9 w-9 rounded-lg glass-btn-secondary text-slate-800 hover:text-slate-950" />
+          </div>
+        )}
 
         {!inRoom && recentMeeting && (
           <RecentMeetingRejoinPopup
@@ -556,6 +562,7 @@ function AuthenticatedShell({
                   <HomePage
                     onEnteredRoom={handleEnteredFromLobby}
                     onWaitingRoom={(ticket) => setWaiting(ticket)}
+                    onStartingMeetingChange={setStartingMeeting}
                   />
                 }
               />

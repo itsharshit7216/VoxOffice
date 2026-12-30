@@ -698,7 +698,7 @@ export function MeetingRoom({
       )}
 
       {/* Minimal Top Bar */}
-      <header className="relative z-10 no-print border-b glass-bar pl-14 md:pl-5 pr-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+      <header className="relative z-10 no-print border-b glass-bar px-4 md:px-5 py-2.5 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <h1 className="text-sm font-semibold text-slate-900 truncate">{room.title}</h1>
           <span className="text-[11px] font-mono px-2 py-0.5 rounded-md glass-subpanel text-slate-800 shrink-0">

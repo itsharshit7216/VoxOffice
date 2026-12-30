@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Calendar01Icon,
   Copy01Icon,
@@ -44,6 +44,7 @@ interface HomePageProps {
     roomCode: string;
     agenda: string;
   }) => void;
+  onStartingMeetingChange?: (starting: boolean) => void;
 }
 
 interface LaterMeetingLink {
@@ -79,7 +80,11 @@ function buildGoogleCalendarUrl(roomCode: string, meetingUrl: string): string {
   return `https://calendar.google.com/calendar/render?${params.toString()}`;
 }
 
-export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
+export function HomePage({
+  onEnteredRoom,
+  onWaitingRoom,
+  onStartingMeetingChange,
+}: HomePageProps) {
   const [joinInput, setJoinInput] = useState('');
   const [passcode, setPasscode] = useState('');
   const [needsPasscode, setNeedsPasscode] = useState(false);
@@ -89,9 +94,16 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
   const [busyAction, setBusyAction] = useState<'new' | 'join' | null>(null);
   const busy = busyAction !== null;
 
+  useEffect(() => {
+    return () => {
+      onStartingMeetingChange?.(false);
+    };
+  }, [onStartingMeetingChange]);
+
   const handleInstantMeeting = async () => {
     setError(null);
     setBusyAction('new');
+    onStartingMeetingChange?.(true);
     try {
       const created = await createMeetingRoom({
         title: 'Untitled Meeting',
@@ -99,6 +111,7 @@ export function HomePage({ onEnteredRoom, onWaitingRoom }: HomePageProps) {
       });
       onEnteredRoom(created);
     } catch (err) {
+      onStartingMeetingChange?.(false);
       setError(err instanceof Error ? err.message : 'Unable to start meeting');
     } finally {
       setBusyAction(null);
