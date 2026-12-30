@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { LoadingSpinner } from '@/components/ui/empty-state';
+import { LoaderOne } from '@/components/ui/loader';
 import { AddPeopleDialog } from '@/components/meeting/AddPeopleDialog';
 import { MicErrorBanner } from '@/components/meeting/MicErrorBanner';
 import { updateProfilePreferences, updateRoomPreJoin } from '@/services/api';
@@ -413,6 +414,18 @@ export function PreJoinPage({
         : micPermission === 'prompt'
           ? 'Ask on enable'
           : 'Not checked';
+
+  if (submitting) {
+    return (
+      <div
+        className="flex-1 flex items-center justify-center p-6"
+        role="status"
+        aria-label="Joining meeting"
+      >
+        <LoaderOne aria-hidden="true" />
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 flex items-center justify-center min-w-0 bg-transparent p-6 overflow-y-auto">

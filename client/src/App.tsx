@@ -347,11 +347,12 @@ function RoomRouteView({
 
   if (loading) {
     return (
-      <div className="flex-1 flex items-center justify-center p-6">
-        <LoadingCard
-          label={`Connecting to ${cleanCode}...`}
-          description="Verifying your meeting session"
-        />
+      <div
+        className="flex-1 flex items-center justify-center p-6"
+        role="status"
+        aria-label="Loading meeting"
+      >
+        <LoaderOne aria-hidden="true" />
       </div>
     );
   }
@@ -537,7 +538,17 @@ function AuthenticatedShell({
           </div>
         )}
 
-        {!inRoom && recentMeeting && (
+        {startingMeeting && (
+          <div
+            className="flex-1 flex items-center justify-center p-6"
+            role="status"
+            aria-label="Starting meeting"
+          >
+            <LoaderOne aria-hidden="true" />
+          </div>
+        )}
+
+        {!inRoom && !startingMeeting && recentMeeting && (
           <RecentMeetingRejoinPopup
             meeting={recentMeeting}
             onRejoin={handleRejoinRecentMeeting}
@@ -545,7 +556,13 @@ function AuthenticatedShell({
           />
         )}
 
-        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        <div
+          className={
+            startingMeeting
+              ? 'hidden'
+              : 'flex-1 flex flex-col min-w-0 min-h-0'
+          }
+        >
           {waiting ? (
             <WaitingRoomScreen
               waiting={waiting}

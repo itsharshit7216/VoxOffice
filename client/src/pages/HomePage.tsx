@@ -175,12 +175,14 @@ export function HomePage({
 
     setError(null);
     setBusyAction('join');
+    onStartingMeetingChange?.(true);
     try {
       const res = await joinMeetingRoom({
         code,
         passcode: needsPasscode ? passcode.trim() : undefined,
       });
       if (res.status === 'WAITING') {
+        onStartingMeetingChange?.(false);
         onWaitingRoom({
           ticketToken: res.ticketToken,
           roomTitle: res.roomMeta.title,
@@ -195,6 +197,7 @@ export function HomePage({
         });
       }
     } catch (err) {
+      onStartingMeetingChange?.(false);
       const msg = err instanceof Error ? err.message : 'Failed to join meeting';
       if (msg.toLowerCase().includes('passcode')) {
         setNeedsPasscode(true);
