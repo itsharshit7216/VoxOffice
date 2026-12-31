@@ -294,44 +294,398 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&#x27;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, n) => {
+      const code = parseInt(n, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : '';
+    })
     .replace(/&nbsp;/g, ' ');
 }
 
-function stripTagsToText(html: string): string {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+interface ParsedHtmlNode {
+  tag: string;
+  attrs: Record<string, string>;
+  children: Array<ParsedHtmlNode | string>;
 }
 
-function appendHtmlInlineToXmlText(xmlText: Y.XmlText, innerHtml: string): void {
-  const tokenRegex = /(<\/?(?:strong|b|em|i|u|s|del|code|br\s*\/?)>)/gi;
-  const parts = innerHtml.split(tokenRegex);
-  let bold = false;
-  let italic = false;
-  let underline = false;
-  let strike = false;
+const HTML_VOID_TAGS = new Set(['br', 'img', 'hr', 'meta', 'link', 'input']);
+const INLINE_TAGS = new Set([
+  'strong',
+  'b',
+  'em',
+  'i',
+  'u',
+  's',
+  'del',
+  'strike',
+  'code',
+  'mark',
+  'span',
+  'a',
+  'sup',
+  'sub',
+  'small',
+  'br',
+  'img',
+]);
 
-  for (const part of parts) {
-    if (!part) continue;
-    const lower = part.toLowerCase();
-    if (lower === '<strong>' || lower === '<b>') bold = true;
-    else if (lower === '</strong>' || lower === '</b>') bold = false;
-    else if (lower === '<em>' || lower === '<i>') italic = true;
-    else if (lower === '</em>' || lower === '</i>') italic = false;
-    else if (lower === '<u>') underline = true;
-    else if (lower === '</u>') underline = false;
-    else if (lower === '<s>' || lower === '<del>') strike = true;
-    else if (lower === '</s>' || lower === '</del>') strike = false;
-    else if (lower.startsWith('<br')) xmlText.insert(xmlText.length, '\n');
-    else {
-      const cleaned = decodeHtmlEntities(part.replace(/<[^>]+>/g, ''));
-      if (!cleaned) continue;
-      const attrs: Record<string, Record<string, never>> = {};
-      if (bold) attrs.bold = {};
-      if (italic) attrs.italic = {};
-      if (underline) attrs.underline = {};
-      if (strike) attrs.strike = {};
-      xmlText.insert(xmlText.length, cleaned, Object.keys(attrs).length ? attrs : undefined);
+function parseHtmlAttributes(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z0-9:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(raw)) !== null) {
+    attrs[m[1].toLowerCase()] = decodeHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
+  }
+  return attrs;
+}
+
+function parseHtmlTree(html: string): Array<ParsedHtmlNode | string> {
+  const root: ParsedHtmlNode = { tag: '#root', attrs: {}, children: [] };
+  const stack: ParsedHtmlNode[] = [root];
+  const tokenRe = /<!--[\s\S]*?-->|<\/?([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>/g;
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m.index > lastIndex) {
+      stack[stack.length - 1].children.push(html.slice(lastIndex, m.index));
+    }
+    lastIndex = tokenRe.lastIndex;
+
+    const full = m[0];
+    if (full.startsWith('<!--')) continue;
+    const tag = m[1].toLowerCase();
+    const rawAttrs = m[2] || '';
+    const isClose = full.startsWith('</');
+
+    if (isClose) {
+      for (let i = stack.length - 1; i > 0; i -= 1) {
+        if (stack[i].tag === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+
+    const node: ParsedHtmlNode = {
+      tag,
+      attrs: parseHtmlAttributes(rawAttrs),
+      children: [],
+    };
+    stack[stack.length - 1].children.push(node);
+
+    const selfClosing = rawAttrs.trim().endsWith('/') || HTML_VOID_TAGS.has(tag);
+    if (!selfClosing) {
+      stack.push(node);
     }
   }
+
+  if (lastIndex < html.length) {
+    stack[stack.length - 1].children.push(html.slice(lastIndex));
+  }
+
+  return root.children;
+}
+
+interface InlineMarks {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  code?: boolean;
+  highlight?: boolean;
+}
+
+function inlineMarksToYAttrs(marks: InlineMarks): Record<string, Record<string, never>> | undefined {
+  const attrs: Record<string, Record<string, never>> = {};
+  if (marks.bold) attrs.bold = {};
+  if (marks.italic) attrs.italic = {};
+  if (marks.underline) attrs.underline = {};
+  if (marks.strike) attrs.strike = {};
+  if (marks.code) attrs.code = {};
+  if (marks.highlight) attrs.highlight = {};
+  return Object.keys(attrs).length > 0 ? attrs : undefined;
+}
+
+function buildInlineYChildren(
+  nodes: Array<ParsedHtmlNode | string>,
+  marks: InlineMarks = {}
+): {
+  inlineChildren: Array<Y.XmlText | Y.XmlElement>;
+  extractedImages: Y.XmlElement[];
+  hasVisibleContent: boolean;
+} {
+  const inlineChildren: Array<Y.XmlText | Y.XmlElement> = [];
+  const extractedImages: Y.XmlElement[] = [];
+  let hasVisibleContent = false;
+  let currentTextRuns: Array<{ text: string; attrs?: Record<string, Record<string, never>> }> = [];
+
+  const flushTextRuns = () => {
+    if (currentTextRuns.length === 0) return;
+    const txt = new Y.XmlText();
+    let offset = 0;
+    for (const run of currentTextRuns) {
+      txt.insert(offset, run.text, run.attrs);
+      offset += run.text.length;
+    }
+    inlineChildren.push(txt);
+    currentTextRuns = [];
+  };
+
+  const walk = (item: ParsedHtmlNode | string, activeMarks: InlineMarks) => {
+    if (typeof item === 'string') {
+      const cleaned = decodeHtmlEntities(item).replace(/\r\n?/g, '\n');
+      if (!cleaned) return;
+      if (cleaned.trim()) hasVisibleContent = true;
+      currentTextRuns.push({ text: cleaned, attrs: inlineMarksToYAttrs(activeMarks) });
+      return;
+    }
+
+    if (item.tag === 'br') {
+      flushTextRuns();
+      inlineChildren.push(new Y.XmlElement('hardBreak'));
+      return;
+    }
+
+    if (item.tag === 'img') {
+      const src = (item.attrs.src || '').trim();
+      if (isSafeRasterDataUrl(src)) {
+        const imgEl = new Y.XmlElement('image');
+        imgEl.setAttribute('src', src);
+        extractedImages.push(imgEl);
+        hasVisibleContent = true;
+      }
+      return;
+    }
+
+    const nextMarks: InlineMarks = { ...activeMarks };
+    if (item.tag === 'strong' || item.tag === 'b') nextMarks.bold = true;
+    else if (item.tag === 'em' || item.tag === 'i') nextMarks.italic = true;
+    else if (item.tag === 'u') nextMarks.underline = true;
+    else if (item.tag === 's' || item.tag === 'del' || item.tag === 'strike') nextMarks.strike = true;
+    else if (item.tag === 'code') nextMarks.code = true;
+    else if (item.tag === 'mark') nextMarks.highlight = true;
+
+    for (const child of item.children) {
+      walk(child, nextMarks);
+    }
+  };
+
+  for (const n of nodes) walk(n, marks);
+  flushTextRuns();
+
+  return { inlineChildren, extractedImages, hasVisibleContent };
+}
+
+function makeParagraphFromInlineNodes(
+  nodes: Array<ParsedHtmlNode | string>
+): { blocks: Y.XmlElement[]; hasVisibleContent: boolean } {
+  const { inlineChildren, extractedImages, hasVisibleContent } = buildInlineYChildren(nodes);
+  const blocks: Y.XmlElement[] = [...extractedImages];
+  if (inlineChildren.length > 0 && hasVisibleContent) {
+    const p = new Y.XmlElement('paragraph');
+    p.insert(0, inlineChildren);
+    blocks.push(p);
+  } else if (blocks.length === 0) {
+    const p = new Y.XmlElement('paragraph');
+    blocks.push(p);
+  }
+  return { blocks, hasVisibleContent };
+}
+
+function collectTableRows(node: ParsedHtmlNode): ParsedHtmlNode[] {
+  const rows: ParsedHtmlNode[] = [];
+  for (const child of node.children) {
+    if (typeof child === 'string') continue;
+    if (child.tag === 'tr') rows.push(child);
+    else if (child.tag === 'thead' || child.tag === 'tbody' || child.tag === 'tfoot') {
+      rows.push(...collectTableRows(child));
+    }
+  }
+  return rows;
+}
+
+function htmlChildrenToBlocks(
+  nodes: Array<ParsedHtmlNode | string>,
+  options?: { allowNestedTables?: boolean }
+): Y.XmlElement[] {
+  const blocks: Y.XmlElement[] = [];
+  let inlineBuffer: Array<ParsedHtmlNode | string> = [];
+
+  const flushInlineBuffer = () => {
+    if (inlineBuffer.length === 0) return;
+    const { hasVisibleContent, blocks: inlineBlocks } = makeParagraphFromInlineNodes(inlineBuffer);
+    if (hasVisibleContent) {
+      blocks.push(...inlineBlocks);
+    }
+    inlineBuffer = [];
+  };
+
+  for (const item of nodes) {
+    if (typeof item === 'string' || INLINE_TAGS.has(item.tag)) {
+      if (typeof item !== 'string' && item.tag === 'img') {
+        flushInlineBuffer();
+        const src = (item.attrs.src || '').trim();
+        if (isSafeRasterDataUrl(src)) {
+          const imgEl = new Y.XmlElement('image');
+          imgEl.setAttribute('src', src);
+          blocks.push(imgEl);
+        }
+      } else {
+        inlineBuffer.push(item);
+      }
+      continue;
+    }
+
+    flushInlineBuffer();
+    const tag = item.tag;
+
+    if (/^h[1-6]$/.test(tag)) {
+      const level = Math.min(3, Math.max(1, Number(tag.slice(1)) || 1));
+      const { inlineChildren, extractedImages, hasVisibleContent } = buildInlineYChildren(item.children);
+      blocks.push(...extractedImages);
+      if (hasVisibleContent) {
+        const el = new Y.XmlElement('heading');
+        el.setAttribute('level', level as unknown as string);
+        if (inlineChildren.length > 0) el.insert(0, inlineChildren);
+        blocks.push(el);
+      }
+      continue;
+    }
+
+    if (tag === 'p') {
+      const { blocks: pBlocks, hasVisibleContent } = makeParagraphFromInlineNodes(item.children);
+      if (hasVisibleContent) {
+        blocks.push(...pBlocks);
+      }
+      continue;
+    }
+
+    if (tag === 'hr') {
+      blocks.push(new Y.XmlElement('horizontalRule'));
+      continue;
+    }
+
+    if (tag === 'pre') {
+      const text = decodeHtmlEntities(extractPlainText(item.children));
+      const codeEl = new Y.XmlElement('codeBlock');
+      if (text) {
+        const txt = new Y.XmlText();
+        txt.insert(0, text);
+        codeEl.insert(0, [txt]);
+      }
+      blocks.push(codeEl);
+      continue;
+    }
+
+    if (tag === 'blockquote') {
+      const innerBlocks = htmlChildrenToBlocks(item.children, options).filter(
+        (b) => b.nodeName !== 'image'
+      );
+      const bq = new Y.XmlElement('blockquote');
+      bq.insert(0, innerBlocks.length > 0 ? innerBlocks : [new Y.XmlElement('paragraph')]);
+      blocks.push(bq);
+      continue;
+    }
+
+    if (tag === 'ul' || tag === 'ol') {
+      const listItems: Y.XmlElement[] = [];
+      for (const child of item.children) {
+        if (typeof child === 'string' || child.tag !== 'li') continue;
+        const innerBlocks = htmlChildrenToBlocks(child.children, options);
+        const liContent = innerBlocks.filter((b) =>
+          ['paragraph', 'bulletList', 'orderedList', 'blockquote', 'codeBlock', 'heading'].includes(
+            b.nodeName
+          )
+        );
+        const li = new Y.XmlElement('listItem');
+        if (liContent.length === 0) {
+          li.insert(0, [new Y.XmlElement('paragraph')]);
+        } else if (
+          liContent[0].nodeName !== 'paragraph' &&
+          liContent[0].nodeName !== 'heading'
+        ) {
+          // TipTap listItem content schema requires starting with a paragraph
+          li.insert(0, [new Y.XmlElement('paragraph'), ...liContent]);
+        } else {
+          li.insert(0, liContent);
+        }
+        listItems.push(li);
+      }
+      if (listItems.length > 0) {
+        const listEl = new Y.XmlElement(tag === 'ol' ? 'orderedList' : 'bulletList');
+        listEl.insert(0, listItems);
+        blocks.push(listEl);
+      }
+      continue;
+    }
+
+    if (tag === 'table') {
+      if (options?.allowNestedTables === false) {
+        // Flatten nested tables cleanly into cell paragraphs so TipTap renders reliably
+        for (const tr of collectTableRows(item)) {
+          for (const cell of tr.children) {
+            if (typeof cell === 'string' || (cell.tag !== 'td' && cell.tag !== 'th')) continue;
+            blocks.push(...htmlChildrenToBlocks(cell.children, { allowNestedTables: false }));
+          }
+        }
+        continue;
+      }
+
+      const rowNodes = collectTableRows(item);
+      const yRows: Y.XmlElement[] = [];
+      let rowIndex = 0;
+      for (const tr of rowNodes) {
+        const yCells: Y.XmlElement[] = [];
+        for (const cell of tr.children) {
+          if (typeof cell === 'string' || (cell.tag !== 'td' && cell.tag !== 'th')) continue;
+          const isHeader = cell.tag === 'th' || rowIndex === 0;
+          const cellBlocks = htmlChildrenToBlocks(cell.children, {
+            allowNestedTables: false,
+          });
+          const cellEl = new Y.XmlElement(isHeader ? 'tableHeader' : 'tableCell');
+          cellEl.insert(
+            0,
+            cellBlocks.length > 0 ? cellBlocks : [new Y.XmlElement('paragraph')]
+          );
+          yCells.push(cellEl);
+        }
+        if (yCells.length > 0) {
+          const trEl = new Y.XmlElement('tableRow');
+          trEl.insert(0, yCells);
+          yRows.push(trEl);
+        }
+        rowIndex += 1;
+      }
+      if (yRows.length > 0) {
+        const tableEl = new Y.XmlElement('table');
+        tableEl.insert(0, yRows);
+        blocks.push(tableEl);
+      }
+      continue;
+    }
+
+    // Generic container (div, section, article, main, etc.)
+    blocks.push(...htmlChildrenToBlocks(item.children, options));
+  }
+
+  flushInlineBuffer();
+  return blocks;
+}
+
+function extractPlainText(nodes: Array<ParsedHtmlNode | string>): string {
+  const parts: string[] = [];
+  for (const n of nodes) {
+    if (typeof n === 'string') parts.push(n);
+    else if (n.tag === 'br') parts.push('\n');
+    else parts.push(extractPlainText(n.children));
+  }
+  return parts.join('');
 }
 
 const MAX_ZIP_ENTRIES = 300;
@@ -410,7 +764,10 @@ function isSafeRasterDataUrl(src: string): boolean {
   return src.length <= 2 * 1024 * 1024 && ALLOWED_IMAGE_DATA_URL_RE.test(src.trim());
 }
 
-export async function importDocxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ blocksCount: number }> {
+export async function importDocxToYDoc(
+  buffer: Buffer,
+  ydoc: Y.Doc
+): Promise<{ blocksCount: number; updateBytes: Uint8Array }> {
   // Validate archive integrity & zip-bomb bounds before invoking mammoth
   await safeLoadZip(buffer);
   const { value: html } = await mammoth.convertToHtml(
@@ -430,109 +787,56 @@ export async function importDocxToYDoc(buffer: Buffer, ydoc: Y.Doc): Promise<{ b
     }
   );
 
-  const fragment = ydoc.getXmlFragment('default');
-  const blockRegex = /<(h[1-6]|p|ul|ol|blockquote|table)[^>]*>([\s\S]*?)<\/\1>/gi;
-  const imgRegex = /<img[^>]+src="([^"]+)"[^>]*>/gi;
-  const nodes: Y.XmlElement[] = [];
+  const tree = parseHtmlTree(html);
+  const nodes = htmlChildrenToBlocks(tree, { allowNestedTables: true });
 
-  let match: RegExpExecArray | null;
-  while ((match = blockRegex.exec(html)) !== null) {
-    const tag = match[1].toLowerCase();
-    const inner = match[2];
-
-    if (tag.startsWith('h')) {
-      const level = Math.min(3, Math.max(1, Number(tag.slice(1)) || 1));
-      const el = new Y.XmlElement('heading');
-      el.setAttribute('level', level as unknown as string);
-      const txt = new Y.XmlText();
-      appendHtmlInlineToXmlText(txt, inner);
-      el.insert(0, [txt]);
-      nodes.push(el);
-    } else if (tag === 'p') {
-      // Extract any embedded images inside the paragraph
-      let imgMatch: RegExpExecArray | null;
-      imgRegex.lastIndex = 0;
-      let hadImage = false;
-      while ((imgMatch = imgRegex.exec(inner)) !== null) {
-        if (!isSafeRasterDataUrl(imgMatch[1])) continue;
-        hadImage = true;
-        const imgEl = new Y.XmlElement('image');
-        imgEl.setAttribute('src', imgMatch[1].trim());
-        nodes.push(imgEl);
-      }
-      const textOnly = inner.replace(imgRegex, '').trim();
-      if (textOnly || !hadImage) {
-        const el = new Y.XmlElement('paragraph');
-        const txt = new Y.XmlText();
-        appendHtmlInlineToXmlText(txt, textOnly);
-        el.insert(0, [txt]);
-        nodes.push(el);
-      }
-    } else if (tag === 'blockquote') {
-      const bq = new Y.XmlElement('blockquote');
+  if (nodes.length === 0) {
+    const { value: rawText } = await mammoth.extractRawText({ buffer });
+    const lines = rawText
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    for (const line of lines) {
       const p = new Y.XmlElement('paragraph');
       const txt = new Y.XmlText();
-      appendHtmlInlineToXmlText(txt, inner);
+      txt.insert(0, line);
       p.insert(0, [txt]);
-      bq.insert(0, [p]);
-      nodes.push(bq);
-    } else if (tag === 'ul' || tag === 'ol') {
-      const listEl = new Y.XmlElement(tag === 'ol' ? 'orderedList' : 'bulletList');
-      const liRegex = /<li[^>]*>([\s\S]*?)<\/li>/gi;
-      let liMatch: RegExpExecArray | null;
-      while ((liMatch = liRegex.exec(inner)) !== null) {
-        const li = new Y.XmlElement('listItem');
-        const p = new Y.XmlElement('paragraph');
-        const txt = new Y.XmlText();
-        appendHtmlInlineToXmlText(txt, liMatch[1]);
-        p.insert(0, [txt]);
-        li.insert(0, [p]);
-        listEl.insert(listEl.length, [li]);
-      }
-      if (listEl.length > 0) nodes.push(listEl);
-    } else if (tag === 'table') {
-      const tableEl = new Y.XmlElement('table');
-      const trRegex = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
-      let trMatch: RegExpExecArray | null;
-      let rowIndex = 0;
-      while ((trMatch = trRegex.exec(inner)) !== null) {
-        const trEl = new Y.XmlElement('tableRow');
-        const cellRegex = /<(th|td)[^>]*>([\s\S]*?)<\/\1>/gi;
-        let cellMatch: RegExpExecArray | null;
-        while ((cellMatch = cellRegex.exec(trMatch[1])) !== null) {
-          const isHeader = cellMatch[1].toLowerCase() === 'th' || rowIndex === 0;
-          const cellEl = new Y.XmlElement(isHeader ? 'tableHeader' : 'tableCell');
-          const p = new Y.XmlElement('paragraph');
-          const txt = new Y.XmlText();
-          appendHtmlInlineToXmlText(txt, cellMatch[2]);
-          p.insert(0, [txt]);
-          cellEl.insert(0, [p]);
-          trEl.insert(trEl.length, [cellEl]);
-        }
-        if (trEl.length > 0) tableEl.insert(tableEl.length, [trEl]);
-        rowIndex += 1;
-      }
-      if (tableEl.length > 0) nodes.push(tableEl);
+      nodes.push(p);
     }
   }
 
   if (nodes.length === 0) {
-    const p = new Y.XmlElement('paragraph');
-    const txt = new Y.XmlText();
-    const fallback = stripTagsToText(html);
-    if (fallback) txt.insert(0, fallback);
-    p.insert(0, [txt]);
-    nodes.push(p);
+    throw new Error('No readable text or images found in this .docx file.');
   }
 
-  ydoc.transact(() => {
-    while (fragment.length > 0) {
-      fragment.delete(0, 1);
+  const fragment = ydoc.getXmlFragment('default');
+  const capturedUpdates: Uint8Array[] = [];
+  const captureListener = (update: Uint8Array, origin: unknown) => {
+    if (origin === 'docx-import') {
+      capturedUpdates.push(update);
     }
-    fragment.insert(0, nodes);
-  }, 'docx-import');
+  };
+  ydoc.on('update', captureListener);
+  try {
+    ydoc.transact(() => {
+      if (fragment.length > 0) {
+        fragment.delete(0, fragment.length);
+      }
+      fragment.insert(0, nodes);
+    }, 'docx-import');
+  } finally {
+    ydoc.off('update', captureListener);
+  }
 
-  return { blocksCount: nodes.length };
+  const updateBytes =
+    capturedUpdates.length === 1
+      ? capturedUpdates[0]
+      : capturedUpdates.length > 1
+        ? Y.mergeUpdates(capturedUpdates)
+        : Y.encodeStateAsUpdate(ydoc);
+
+  return { blocksCount: nodes.length, updateBytes };
 }
 
 export async function exportPptxBuffer(title: string, ydoc: Y.Doc): Promise<Buffer> {

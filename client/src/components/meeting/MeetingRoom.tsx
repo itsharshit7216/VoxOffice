@@ -184,6 +184,54 @@ export function MeetingRoom({
     return () => subscription.unsubscribe();
   }, []);
 
+  // Keep participants in sync immediately when someone joins via Edge Function (voxboard-rooms)
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+
+    const triggerSync = () => {
+      if (cancelled) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (!cancelled) {
+          clientRef.current?.sendSyncParticipants();
+        }
+      }, 200);
+    };
+
+    void getSupabaseAccessToken()
+      .then((tok) => {
+        if (cancelled || !tok) return;
+        void supabase.realtime.setAuth(tok);
+        channel = supabase
+          .channel(`room-participants-${initialRoom.id}-${Math.random().toString(36).slice(2, 8)}`)
+          .on(
+            'postgres_changes',
+            {
+              event: '*',
+              schema: 'public',
+              table: 'participants',
+              filter: `room_id=eq.${initialRoom.id}`,
+            },
+            triggerSync
+          )
+          .subscribe();
+      })
+      .catch(() => {
+        // ignore offline realtime setup failures; WS sync remains active
+      });
+
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      if (channel) {
+        void supabase.removeChannel(channel);
+      }
+    };
+  }, [initialRoom.id]);
+
   const pushNotice = useCallback((level: ToastNotice['level'], message: string) => {
     const id = `${Date.now()}-${Math.random()}`;
     setNotices((prev) => [...prev.slice(-3), { id, level, message }]);

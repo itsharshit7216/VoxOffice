@@ -1,6 +1,7 @@
 import { type Request, Router } from 'express';
 import multer from 'multer';
 import { env } from '../config/env.js';
+import { publishRoomEvent } from '../config/redis.js';
 import { createUserSupabaseClient } from '../config/supabase.js';
 import {
   type AuthenticatedRequest,
@@ -31,6 +32,7 @@ import {
   getOrLoadRoomByCode,
   joinMeetingRoom,
   recordAudit,
+  syncRoomParticipantsFromDb,
   updatePreJoinDetails,
   verifySessionToken,
 } from '../services/room.service.js';
@@ -204,7 +206,11 @@ roomsRouter.get('/:code/session', requireAuth, async (req: AuthenticatedRequest,
       res.status(410).json({ error: 'Meeting has ended.' });
       return;
     }
-    const participant = room.participants.get(payload.userId);
+    let participant = room.participants.get(payload.userId);
+    if (!participant) {
+      await syncRoomParticipantsFromDb(room, req.supabase!, { force: true });
+      participant = room.participants.get(payload.userId);
+    }
     if (!participant) {
       res.status(403).json({ error: 'Participant no longer in room.' });
       return;
@@ -272,7 +278,11 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
       res.status(404).json({ error: 'Room not found' });
       return;
     }
-    const actor = room.participants.get(payload.userId);
+    let actor = room.participants.get(payload.userId);
+    if (!actor && sb) {
+      await syncRoomParticipantsFromDb(room, sb, { force: true });
+      actor = room.participants.get(payload.userId);
+    }
     if (!actor || !effectiveCanEditDoc(room, actor)) {
       res.status(403).json({ error: 'Word editing is locked or restricted.' });
       return;
@@ -283,7 +293,12 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
     }
     assertValidZipBuffer(req.file.buffer);
     const result = await importDocxToYDoc(req.file.buffer, room.docYdoc);
+    const docUpdateBase64 = Buffer.from(result.updateBytes).toString('base64');
     await flushRoomYDocs(room, sb ?? undefined);
+    void publishRoomEvent(room.id, {
+      eventType: 'DOC_YJS_UPDATE',
+      updateBase64: docUpdateBase64,
+    });
     recordAudit(
       room,
       actor.name,
@@ -293,7 +308,7 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
       sb ?? undefined
     );
     broadcastRoomSnapshot(room);
-    res.json({ ok: true, ...result });
+    res.json({ ok: true, blocksCount: result.blocksCount, docUpdateBase64 });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Import failed' });
   }
@@ -321,7 +336,11 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
       res.status(404).json({ error: 'Room not found' });
       return;
     }
-    const actor = room.participants.get(payload.userId);
+    let actor = room.participants.get(payload.userId);
+    if (!actor && sb) {
+      await syncRoomParticipantsFromDb(room, sb, { force: true });
+      actor = room.participants.get(payload.userId);
+    }
     if (!actor || !effectiveCanEditSlides(room, actor)) {
       res.status(403).json({ error: 'Slide editing is locked or restricted.' });
       return;

@@ -35,7 +35,7 @@ import {
 import * as Y from 'yjs';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { importDocxFile } from '@/services/api';
-import type { RoomRealtimeClient } from '@/services/roomClient';
+import { base64ToBytes, type RoomRealtimeClient } from '@/services/roomClient';
 import type { Participant, PendingFileChangeMeta, SharedFileEditSettings } from '@/types';
 import { PendingChangesBanner } from './PendingChangesBanner';
 import { ShareFileButton } from './ShareFileButton';
@@ -252,6 +252,10 @@ export function WordWorkspace({
     setImporting(true);
     try {
       const res = await importDocxFile(roomCode, token, file);
+      if (res.docUpdateBase64) {
+        // Apply immediately so the uploader sees imported content even if WS lags or hits another instance.
+        client.applyRemoteDocUpdate(base64ToBytes(res.docUpdateBase64));
+      }
       onNotice('info', `Imported ${file.name} (${res.blocksCount} blocks).`);
     } catch (err) {
       onNotice('error', err instanceof Error ? err.message : 'Failed to import .docx');

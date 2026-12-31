@@ -389,7 +389,7 @@ export async function importDocxFile(
   code: string,
   roomToken: string,
   file: File
-): Promise<{ blocksCount: number }> {
+): Promise<{ blocksCount: number; docUpdateBase64?: string }> {
   const form = new FormData();
   form.append('file', file);
   const sbToken = (await getSupabaseAccessToken()) || '';

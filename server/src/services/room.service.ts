@@ -183,6 +183,8 @@ export interface RoomRuntime {
   waitingRoom: Map<string, WaitingUser>;
   waitingSockets: Map<string, WaitingConnection>;
   connections: Map<string, ActiveConnection>;
+  remoteOnline: Map<string, number>;
+  participantsSyncedAt: number;
   chat: ChatMessage[];
   auditLogs: AuditEntry[];
   pendingFileChanges: Map<string, PendingFileChangeRecord>;
@@ -200,19 +202,281 @@ export interface RoomRuntime {
 }
 
 export const EMPTY_ROOM_TIMEOUT_MS = env.EMPTY_ROOM_TIMEOUT_MS;
+export const REMOTE_PRESENCE_TTL_MS = 45_000;
+const PARTICIPANTS_SYNC_THROTTLE_MS = 1_500;
+const VALID_ROLES = new Set<Role>(['HOST', 'CO_HOST', 'PRESENTER', 'EDITOR', 'VIEWER']);
 
 const activeRooms = new Map<string, RoomRuntime>();
+
+function pruneStaleRemoteOnline(room: RoomRuntime, now = Date.now()): void {
+  if (!room.remoteOnline) return;
+  for (const [uid, seenAt] of room.remoteOnline.entries()) {
+    if (seenAt <= now - REMOTE_PRESENCE_TTL_MS) {
+      room.remoteOnline.delete(uid);
+      const p = room.participants.get(uid);
+      if (p) p.online = Boolean(room.connections?.has(uid));
+    }
+  }
+}
+
+export function isParticipantOnline(
+  room: Pick<RoomRuntime, 'connections' | 'remoteOnline'>,
+  userId: string,
+  now = Date.now()
+): boolean {
+  if (room.connections?.has(userId)) return true;
+  const seenAt = room.remoteOnline?.get(userId);
+  return typeof seenAt === 'number' && seenAt > now - REMOTE_PRESENCE_TTL_MS;
+}
+
+function hasAnyConnectedParticipant(room: RoomRuntime): boolean {
+  if (room.connections.size > 0) return true;
+  pruneStaleRemoteOnline(room);
+  return room.remoteOnline.size > 0;
+}
+
+function sanitizeRemoteParticipant(roomId: string, raw: unknown): Participant | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 128) : '';
+  const authUserId = typeof obj.authUserId === 'string' ? obj.authUserId.trim().slice(0, 128) : '';
+  if (!id || !authUserId) return null;
+  const rawRole = String(obj.role ?? 'EDITOR') as Role;
+  const role: Role = VALID_ROLES.has(rawRole) ? rawRole : 'EDITOR';
+  return {
+    id,
+    authUserId,
+    roomId,
+    email: typeof obj.email === 'string' ? obj.email.slice(0, 200) : '',
+    name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 80) : 'Participant',
+    color: typeof obj.color === 'string' && obj.color.trim() ? obj.color.trim().slice(0, 24) : COLLAB_COLORS[0],
+    role,
+    canSpeak: Boolean(obj.canSpeak),
+    forceMuted: Boolean(obj.forceMuted),
+    isMuted: obj.isMuted !== undefined ? Boolean(obj.isMuted) : true,
+    isSpeaking: Boolean(obj.isSpeaking),
+    audioLevel: Number.isFinite(Number(obj.audioLevel)) ? Number(obj.audioLevel) : 0,
+    handRaised: Boolean(obj.handRaised),
+    handRaisedAt: typeof obj.handRaisedAt === 'number' ? obj.handRaisedAt : null,
+    canEditDoc: Boolean(obj.canEditDoc),
+    canEditSlide: Boolean(obj.canEditSlide),
+    online: true,
+    joinedAt: typeof obj.joinedAt === 'number' ? obj.joinedAt : Date.now(),
+  };
+}
+
+export function mergeRoomParticipantsFromDb(
+  room: Pick<RoomRuntime, 'participants' | 'connections' | 'remoteOnline'>,
+  dbParticipants: Participant[],
+  now = Date.now()
+): boolean {
+  let changed = false;
+  for (const dbP of dbParticipants) {
+    const existing = room.participants.get(dbP.id);
+    if (!existing) {
+      room.participants.set(dbP.id, {
+        ...dbP,
+        online: isParticipantOnline(room, dbP.id, now),
+      });
+      changed = true;
+      continue;
+    }
+
+    const nextOnline = isParticipantOnline(room, dbP.id, now);
+    if (
+      existing.name !== dbP.name ||
+      existing.email !== dbP.email ||
+      existing.color !== dbP.color ||
+      existing.role !== dbP.role ||
+      existing.canSpeak !== dbP.canSpeak ||
+      existing.forceMuted !== dbP.forceMuted ||
+      existing.canEditDoc !== dbP.canEditDoc ||
+      existing.canEditSlide !== dbP.canEditSlide ||
+      existing.online !== nextOnline
+    ) {
+      existing.name = dbP.name;
+      existing.email = dbP.email;
+      existing.color = dbP.color;
+      existing.role = dbP.role;
+      existing.canSpeak = dbP.canSpeak;
+      existing.forceMuted = dbP.forceMuted;
+      existing.canEditDoc = dbP.canEditDoc;
+      existing.canEditSlide = dbP.canEditSlide;
+      existing.online = nextOnline;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export async function syncRoomParticipantsFromDb(
+  room: RoomRuntime,
+  sbOverride?: SbClient | null,
+  options?: { force?: boolean }
+): Promise<boolean> {
+  const now = Date.now();
+  if (!options?.force && now - room.participantsSyncedAt < PARTICIPANTS_SYNC_THROTTLE_MS) {
+    return false;
+  }
+  const sb = sbOverride ?? getPersistenceClient(room);
+  if (!sb) return false;
+  room.participantsSyncedAt = now;
+  const dbList = await loadParticipantsForRoom(sb, room.id);
+  if (dbList.length === 0) return false;
+  return mergeRoomParticipantsFromDb(room, dbList, now);
+}
+
+export function applyRemotePresenceEvent(
+  room: Pick<RoomRuntime, 'id' | 'participants' | 'connections' | 'remoteOnline'>,
+  event: Record<string, unknown>,
+  now = Date.now()
+): { changed: boolean; needsDbSync: boolean } {
+  const userId = typeof event.userId === 'string' ? event.userId.trim() : '';
+  if (!userId) return { changed: false, needsDbSync: false };
+
+  const online = Boolean(event.online);
+  let changed = false;
+  let needsDbSync = false;
+
+  if (online) {
+    const wasOnline = isParticipantOnline(room, userId, now);
+    room.remoteOnline.set(userId, now);
+    const existing = room.participants.get(userId);
+    if (!existing) {
+      const sanitized = sanitizeRemoteParticipant(room.id, event.participant);
+      if (sanitized) {
+        room.participants.set(sanitized.id, sanitized);
+        changed = true;
+      } else {
+        needsDbSync = true;
+      }
+    } else if (!existing.online || !wasOnline) {
+      existing.online = true;
+      changed = true;
+    }
+    return { changed, needsDbSync };
+  }
+
+  room.remoteOnline.delete(userId);
+  const existing = room.participants.get(userId);
+  if (existing) {
+    const nextOnline = isParticipantOnline(room, userId, now);
+    if (existing.online !== nextOnline) {
+      existing.online = nextOnline;
+      if (!nextOnline) {
+        existing.isSpeaking = false;
+        existing.audioLevel = 0;
+        existing.isMuted = true;
+      }
+      changed = true;
+    }
+  }
+  return { changed, needsDbSync: false };
+}
+
+function publishPresenceState(room: RoomRuntime, participant: Participant, online: boolean): void {
+  void publishRoomEvent(room.id, {
+    eventType: 'PARTICIPANT_PRESENCE',
+    userId: participant.id,
+    online,
+    ...(online ? { participant: { ...participant, online: true } } : {}),
+  });
+}
+
+// Periodically renew presence heartbeats so remote instances do not expire active peers after 45s.
+const remotePresenceHeartbeat = setInterval(() => {
+  for (const room of activeRooms.values()) {
+    if (room.status !== 'ACTIVE' || room.connections.size === 0) continue;
+    for (const uid of room.connections.keys()) {
+      const p = room.participants.get(uid);
+      if (p) publishPresenceState(room, p, true);
+    }
+  }
+}, 20_000);
+remotePresenceHeartbeat.unref?.();
 
 setRoomEventHandler((roomId, event) => {
   const room = activeRooms.get(roomId);
   if (!room) return;
   const kind = String(event.eventType ?? '');
-  const payload = event.payload as Record<string, unknown> | undefined;
-  if (!payload) return;
 
   if (kind === 'BROADCAST_JSON') {
+    const payload = event.payload as Record<string, unknown> | undefined;
+    if (!payload) return;
     for (const conn of room.connections.values()) {
       sendJson(conn.ws, payload);
+    }
+    return;
+  }
+
+  if (kind === 'PARTICIPANT_PRESENCE') {
+    const { changed, needsDbSync } = applyRemotePresenceEvent(room, event);
+    if (needsDbSync) {
+      void syncRoomParticipantsFromDb(room, undefined, { force: true }).then((dbChanged) => {
+        if (dbChanged || changed) {
+          broadcastRoomSnapshot(room);
+        }
+      });
+      return;
+    }
+    if (changed) {
+      clearEmptyRoomCloseTimer(room);
+      broadcastRoomSnapshot(room);
+    }
+    return;
+  }
+
+  if (kind === 'PRESENCE_PING') {
+    for (const uid of room.connections.keys()) {
+      const p = room.participants.get(uid);
+      if (p) publishPresenceState(room, p, true);
+    }
+    return;
+  }
+
+  if (kind === 'PARTICIPANTS_SYNC_REQUEST') {
+    void syncRoomParticipantsFromDb(room, undefined, { force: true }).then((dbChanged) => {
+      if (dbChanged) {
+        broadcastRoomSnapshot(room);
+      }
+    });
+    return;
+  }
+
+  if (kind === 'DOC_YJS_UPDATE') {
+    const updateBase64 = typeof event.updateBase64 === 'string' ? event.updateBase64 : '';
+    if (!updateBase64) return;
+    try {
+      const updateBytes = new Uint8Array(Buffer.from(updateBase64, 'base64'));
+      if (updateBytes.byteLength > 0 && updateBytes.byteLength <= env.MAX_YJS_DOC_BYTES) {
+        Y.applyUpdate(room.docYdoc, updateBytes, 'redis-sync');
+      }
+    } catch {
+      // ignore malformed cross-instance Yjs update frame
+    }
+    return;
+  }
+
+  if (kind === 'PARTICIPANT_REMOVED') {
+    const userId = typeof event.userId === 'string' ? event.userId.trim() : '';
+    if (!userId) return;
+    const reason =
+      typeof event.reason === 'string' && event.reason.trim()
+        ? event.reason.trim()
+        : 'Removed from meeting by host.';
+    room.remoteOnline.delete(userId);
+    const localConn = room.connections.get(userId);
+    if (localConn) {
+      sendJson(localConn.ws, { type: 'KICKED', reason });
+      localConn.ws.close(4003, 'Removed by host');
+      room.connections.delete(userId);
+    }
+    const deleted = room.participants.delete(userId);
+    if (deleted || localConn) {
+      broadcastRoomSnapshot(room);
+      if (room.status === 'ACTIVE' && !hasAnyConnectedParticipant(room)) {
+        scheduleEmptyRoomClose(room);
+      }
     }
   }
 });
@@ -333,7 +597,7 @@ function scheduleEmptyRoomClose(
   timeoutMs = EMPTY_ROOM_TIMEOUT_MS
 ): void {
   if (room.status === 'ENDED') return;
-  if (room.connections.size > 0) {
+  if (hasAnyConnectedParticipant(room)) {
     clearEmptyRoomCloseTimer(room);
     return;
   }
@@ -727,6 +991,8 @@ export async function getOrLoadRoomById(
     waitingRoom: new Map(),
     waitingSockets: new Map(),
     connections: new Map(),
+    remoteOnline: new Map(),
+    participantsSyncedAt: Date.now(),
     chat,
     auditLogs,
     pendingFileChanges: new Map(),
@@ -774,6 +1040,7 @@ export function buildRoomSnapshot(
   room: RoomRuntime,
   viewer?: Participant | null
 ): RoomSnapshot {
+  pruneStaleRemoteOnline(room);
   const isController = !viewer ? false : isHostOrCoHost(viewer.role);
   const isSharer = !viewer ? false : isFileController(room, viewer);
   const pendingList = room.pendingFileChanges ? Array.from(room.pendingFileChanges.values()) : [];
@@ -807,9 +1074,13 @@ export function buildRoomSnapshot(
     endedAt: room.endedAt,
     policies: { ...room.policies },
     presenter: { ...room.presenter },
-    participants: Array.from(room.participants.values()).map((p) =>
-      isController || !viewer || p.id === viewer.id ? p : { ...p, email: '' }
-    ),
+    participants: Array.from(room.participants.values()).map((p) => {
+      const online = isParticipantOnline(room, p.id);
+      const normalized = p.online === online ? p : { ...p, online };
+      return isController || !viewer || p.id === viewer.id
+        ? normalized
+        : { ...normalized, email: '' };
+    }),
     waitingRoom: isController ? Array.from(room.waitingRoom.values()) : [],
     chat: room.chat.slice(-120),
     auditLogs: isController ? room.auditLogs.slice(0, 60) : [],
@@ -1178,7 +1449,11 @@ export async function updatePreJoinDetails(input: {
     return { status: 'ERROR', code: 410, error: 'Meeting has ended.' };
   }
 
-  const actor = room.participants.get(payload.userId);
+  let actor = room.participants.get(payload.userId);
+  if (!actor) {
+    await syncRoomParticipantsFromDb(room, input.sb, { force: true });
+    actor = room.participants.get(payload.userId);
+  }
   if (!actor) {
     return { status: 'ERROR', code: 403, error: 'Participant no longer in room.' };
   }
@@ -1383,7 +1658,15 @@ export async function handleActiveSocketConnection(
     ws.close(4010, 'Meeting ended');
     return;
   }
-  const participant = room.participants.get(payload.userId);
+  let participant = room.participants.get(payload.userId);
+  if (!participant) {
+    // Participants may join via the Supabase Edge Function (`voxboard-rooms`) without touching this Node cache yet.
+    await syncRoomParticipantsFromDb(room, sb, { force: true });
+    participant = room.participants.get(payload.userId);
+  } else {
+    // Refresh in case other participants joined via Edge Function before this socket connected.
+    await syncRoomParticipantsFromDb(room, sb);
+  }
   if (!participant) {
     sendJson(ws, { type: 'KICKED', reason: 'Session revoked.' });
     ws.close();
@@ -1409,6 +1692,8 @@ export async function handleActiveSocketConnection(
   room.connections.set(participant.id, conn);
   participant.online = true;
   clearEmptyRoomCloseTimer(room);
+  publishPresenceState(room, participant, true);
+  void publishRoomEvent(room.id, { eventType: 'PRESENCE_PING' });
 
   sendJson(ws, {
     type: 'ROOM_SNAPSHOT',
@@ -1565,11 +1850,14 @@ export async function handleActiveSocketConnection(
     if (activeConn === conn) {
       room.connections.delete(participant.id);
       const current = room.participants.get(participant.id);
+      const stillOnline = isParticipantOnline(room, participant.id);
       if (current) {
-        current.online = false;
-        current.isSpeaking = false;
-        current.audioLevel = 0;
-        current.isMuted = true;
+        current.online = stillOnline;
+        if (!stillOnline) {
+          current.isSpeaking = false;
+          current.audioLevel = 0;
+          current.isMuted = true;
+        }
       }
       if (conn.docAwarenessIds.size > 0) {
         awarenessProtocol.removeAwarenessStates(
@@ -1585,11 +1873,14 @@ export async function handleActiveSocketConnection(
           null
         );
       }
+      if (current) {
+        publishPresenceState(room, current, false);
+      }
       for (const other of room.connections.values()) {
         sendJson(other.ws, { type: 'PEER_LEFT', userId: participant.id });
       }
       broadcastRoomSnapshot(room);
-      if (room.status === 'ACTIVE' && room.connections.size === 0) {
+      if (room.status === 'ACTIVE' && !hasAnyConnectedParticipant(room)) {
         scheduleEmptyRoomClose(room);
       }
     }
@@ -1619,6 +1910,15 @@ async function handleJsonClientMessage(
     }
     room.lastMemberToken = tok;
     room.memberTokens.set(actor.id, tok);
+    return;
+  }
+
+  if (type === 'SYNC_PARTICIPANTS') {
+    const changed = await syncRoomParticipantsFromDb(room, sb);
+    if (changed) {
+      broadcastRoomSnapshot(room);
+    }
+    void publishRoomEvent(room.id, { eventType: 'PARTICIPANTS_SYNC_REQUEST' });
     return;
   }
 
@@ -2703,7 +3003,13 @@ async function handleHostAction(
       conn.ws.close(4003, 'Removed by host');
       room.connections.delete(target.id);
     }
+    room.remoteOnline.delete(target.id);
     room.participants.delete(target.id);
+    void publishRoomEvent(room.id, {
+      eventType: 'PARTICIPANT_REMOVED',
+      userId: target.id,
+      reason: `Removed from meeting by ${actor.name}.`,
+    });
     if (sb) void deleteParticipant(sb, target.id);
     if (room.presenter.presenterId === target.id) {
       room.presenter.presenterId = room.hostId;
@@ -2711,7 +3017,7 @@ async function handleHostAction(
     }
     recordAudit(room, actor.name, 'PARTICIPANT_REMOVED', target.name, actor.authUserId);
     broadcastRoomSnapshot(room);
-    if (room.status === 'ACTIVE' && room.connections.size === 0) {
+    if (room.status === 'ACTIVE' && !hasAnyConnectedParticipant(room)) {
       scheduleEmptyRoomClose(room);
     }
     return;
@@ -2934,7 +3240,7 @@ async function finalizeMeetingRoom(
 }
 
 export async function closeEmptyRoomIfIdle(room: RoomRuntime): Promise<boolean> {
-  if (room.status === 'ENDED' || room.connections.size > 0) {
+  if (room.status === 'ENDED' || hasAnyConnectedParticipant(room)) {
     return false;
   }
   const minutes = Math.max(1, Math.round(EMPTY_ROOM_TIMEOUT_MS / 60000));
