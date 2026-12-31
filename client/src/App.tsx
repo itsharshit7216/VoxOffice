@@ -473,10 +473,12 @@ function RoomRouteView({
 function AuthenticatedShell({
   user,
   onSignOut,
+  onAccountDeleted,
   onUserDisplayNameUpdated,
 }: {
   user: AuthUser;
   onSignOut: () => void;
+  onAccountDeleted: () => void;
   onUserDisplayNameUpdated: (nextName: string) => void;
 }) {
   const location = useLocation();
@@ -598,7 +600,13 @@ function AuthenticatedShell({
               <Route path="/history" element={<HistoryPage />} />
               <Route
                 path="/system"
-                element={<SystemPage onEnteredRoom={handleEnteredFromLobby} />}
+                element={
+                  <SystemPage
+                    userEmail={user.email}
+                    onAccountDeleted={onAccountDeleted}
+                    onEnteredRoom={handleEnteredFromLobby}
+                  />
+                }
               />
               <Route path="/architecture" element={<ArchitecturePage />} />
               <Route path="/settings" element={<Navigate to="/system" replace />} />
@@ -704,6 +712,18 @@ export default function App() {
     setUser(null);
   };
 
+  const handleAccountDeleted = () => {
+    void signOutUser();
+    try {
+      localStorage.removeItem('voxboard_audio_prefs');
+      sessionStorage.clear();
+    } catch {
+      // ignore storage cleanup errors
+    }
+    setPasswordRecovery(false);
+    setUser(null);
+  };
+
   if (checkingAuth) {
     return (
       <div className="min-h-screen bg-transparent flex items-center justify-center p-6">
@@ -804,6 +824,7 @@ export default function App() {
         <AuthenticatedShell
           user={user}
           onSignOut={handleSignOut}
+          onAccountDeleted={handleAccountDeleted}
           onUserDisplayNameUpdated={(nextName) =>
             setUser((prev) => (prev ? { ...prev, name: nextName } : prev))
           }

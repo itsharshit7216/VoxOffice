@@ -45,6 +45,24 @@ export const CH_DOC_AWARENESS = 0x01;
 export const CH_SLIDES_SYNC = 0x02;
 export const CH_SLIDES_AWARENESS = 0x03;
 
+const MAX_PENDING_JSON_QUEUE = 50;
+const DURABLE_JSON_TYPES = new Set([
+  'CHAT_SEND',
+  'CHAT_TOGGLE_DECISION',
+  'PROPOSE_FILE_CHANGE',
+  'REVIEW_FILE_CHANGE',
+  'UNDO_LAST_COMMIT',
+  'CREATE_MEETING_FILE',
+  'OPEN_MEETING_FILE',
+  'RENAME_MEETING_FILE',
+  'DELETE_MEETING_FILE',
+  'UPDATE_SHARE_SETTINGS',
+  'SHARE_FILE_VIEW',
+  'HOST_ACTION',
+  'RAISE_HAND',
+  'REPORT_ABUSE',
+]);
+
 export interface RoomClientEvents {
   onSnapshot?: (snapshot: RoomSnapshot, selfId: string) => void;
   onVoiceUpdate?: (payload: {
@@ -82,6 +100,7 @@ export interface RoomClientEvents {
     active: boolean;
   }) => void;
   onKicked?: (reason: string) => void;
+  onForceMuted?: (payload: { targetUserId?: string; reason?: string }) => void;
   onMeetingEnded?: (endedAt: number) => void;
   onConnectionStatus?: (status: 'connecting' | 'connected' | 'reconnecting' | 'closed') => void;
 }
@@ -102,6 +121,10 @@ export class RoomRealtimeClient {
   private reconnectAttempt = 0;
   private lastAwarenessUserKey = '';
   private authUnsubscribe: (() => void) | null = null;
+  private pendingJsonQueue: Array<Record<string, unknown>> = [];
+  private queuedNoticeSent = false;
+  private hasUnsyncedDoc = false;
+  private hasUnsyncedSlides = false;
 
   constructor(token: string, events: RoomClientEvents) {
     this.token = token;
@@ -152,6 +175,7 @@ export class RoomRealtimeClient {
         this.ws = ws;
 
         ws.onopen = () => {
+          if (this.ws !== ws) return;
           this.reconnectAttempt = 0;
           this.events.onConnectionStatus?.('connected');
           this.startKeepAlivePing();
@@ -170,6 +194,7 @@ export class RoomRealtimeClient {
         };
 
         ws.onmessage = (evt) => {
+          if (this.ws !== ws) return;
           if (evt.data instanceof ArrayBuffer) {
             this.handleBinaryMessage(new Uint8Array(evt.data));
             return;
@@ -185,6 +210,7 @@ export class RoomRealtimeClient {
         };
 
         ws.onclose = (evt) => {
+          if (this.ws !== ws) return;
           this.stopKeepAlivePing();
           if (this.closedManually) {
             this.events.onConnectionStatus?.('closed');
@@ -241,7 +267,10 @@ export class RoomRealtimeClient {
 
   private handleLocalDocUpdate = (update: Uint8Array, origin: unknown): void => {
     if (origin === 'remote') return;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.hasUnsyncedDoc = true;
+      return;
+    }
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, CH_DOC_SYNC);
     syncProtocol.writeUpdate(enc, update);
@@ -250,7 +279,10 @@ export class RoomRealtimeClient {
 
   private handleLocalSlidesUpdate = (update: Uint8Array, origin: unknown): void => {
     if (origin === 'remote') return;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.hasUnsyncedSlides = true;
+      return;
+    }
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, CH_SLIDES_SYNC);
     syncProtocol.writeUpdate(enc, update);
@@ -290,6 +322,9 @@ export class RoomRealtimeClient {
       if (encoding.length(encoder) > 1 && this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(encoding.toUint8Array(encoder));
       }
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.hasUnsyncedDoc = false;
+      }
       return;
     }
 
@@ -300,6 +335,9 @@ export class RoomRealtimeClient {
       syncProtocol.readSyncMessage(decoder, encoder, this.slidesYdoc, 'remote');
       if (encoding.length(encoder) > 1 && this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(encoding.toUint8Array(encoder));
+      }
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.hasUnsyncedSlides = false;
       }
       return;
     }
@@ -327,6 +365,7 @@ export class RoomRealtimeClient {
   private handleJsonMessage(msg: Record<string, unknown>): void {
     const type = String(msg.type ?? '');
     if (type === 'ROOM_SNAPSHOT') {
+      this.flushPendingJsonQueue();
       this.events.onSnapshot?.(msg.snapshot as RoomSnapshot, String(msg.selfId));
     } else if (type === 'PARTICIPANT_VOICE') {
       this.events.onVoiceUpdate?.({
@@ -402,17 +441,82 @@ export class RoomRealtimeClient {
         userName: String(msg.userName ?? 'Participant'),
         active: Boolean(msg.active),
       });
+    } else if (type === 'FORCE_MUTED') {
+      this.events.onForceMuted?.({
+        targetUserId: typeof msg.targetUserId === 'string' ? msg.targetUserId : undefined,
+        reason: typeof msg.reason === 'string' ? msg.reason : undefined,
+      });
     } else if (type === 'KICKED') {
       this.closedManually = true;
+      this.clearPendingState();
       this.events.onKicked?.(String(msg.reason ?? 'Removed by host'));
     } else if (type === 'MEETING_ENDED') {
+      this.clearPendingState();
       this.events.onMeetingEnded?.(Number(msg.endedAt ?? Date.now()));
     }
+  }
+
+  private flushPendingJsonQueue(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const flushedCount = this.pendingJsonQueue.length;
+    while (this.pendingJsonQueue.length > 0) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) break;
+      const next = this.pendingJsonQueue.shift()!;
+      this.ws.send(JSON.stringify(next));
+    }
+    if (this.pendingJsonQueue.length === 0) {
+      this.queuedNoticeSent = false;
+      if (flushedCount > 0) {
+        this.events.onHostNotice?.({
+          id: `${Date.now()}-${Math.random()}`,
+          level: 'info',
+          message:
+            flushedCount === 1
+              ? 'Reconnected — sent your queued action.'
+              : `Reconnected — sent ${flushedCount} queued actions.`,
+        });
+      }
+    }
+  }
+
+  private clearPendingState(): void {
+    this.pendingJsonQueue = [];
+    this.queuedNoticeSent = false;
+    this.hasUnsyncedDoc = false;
+    this.hasUnsyncedSlides = false;
+  }
+
+  public hasUnsyncedWork(): boolean {
+    return (
+      this.hasUnsyncedDoc ||
+      this.hasUnsyncedSlides ||
+      this.pendingJsonQueue.length > 0
+    );
+  }
+
+  public getPendingQueueLength(): number {
+    return this.pendingJsonQueue.length;
   }
 
   public sendJson(payload: Record<string, unknown>): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(payload));
+      return;
+    }
+    const type = String(payload.type ?? '');
+    if (!this.closedManually && DURABLE_JSON_TYPES.has(type)) {
+      if (this.pendingJsonQueue.length >= MAX_PENDING_JSON_QUEUE) {
+        this.pendingJsonQueue.shift();
+      }
+      this.pendingJsonQueue.push(payload);
+      if (!this.queuedNoticeSent) {
+        this.queuedNoticeSent = true;
+        this.events.onHostNotice?.({
+          id: `${Date.now()}-${Math.random()}`,
+          level: 'info',
+          message: 'Reconnecting — your action is queued and will sync automatically.',
+        });
+      }
     }
   }
 
@@ -599,6 +703,7 @@ export class RoomRealtimeClient {
 
   public destroy(): void {
     this.closedManually = true;
+    this.clearPendingState();
     this.stopKeepAlivePing();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);

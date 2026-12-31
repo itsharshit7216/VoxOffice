@@ -11,6 +11,7 @@ import {
   MicOff,
   Power,
   Presentation,
+  Unlock,
   UserCheck,
   Volume2,
   Wrench,
@@ -271,22 +272,67 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
       </div>
 
       {/* Quick Actions */}
-      <div className="grid grid-cols-2 gap-2">
+      <div className="grid grid-cols-3 gap-1.5">
         <button
           type="button"
           onClick={() => client.sendHostAction('MUTE_ALL')}
-          className="py-2 px-2.5 rounded-lg glass-btn-secondary text-slate-900 text-xs font-medium flex items-center justify-center gap-1.5 transition"
+          className="py-2 px-2 rounded-lg glass-btn-secondary text-slate-900 text-[11px] font-medium flex items-center justify-center gap-1 transition"
         >
           <MicOff className="h-3.5 w-3.5 text-slate-600" /> Mute all
         </button>
         <button
           type="button"
-          onClick={() => client.sendHostAction('FORCE_SYNC_ALL')}
-          className="py-2 px-2.5 rounded-lg glass-btn-secondary text-slate-900 text-xs font-medium flex items-center justify-center gap-1.5 transition"
+          onClick={() => client.updatePolicies({ isLocked: !room.policies.isLocked })}
+          className={`py-2 px-2 rounded-lg border text-[11px] font-medium flex items-center justify-center gap-1 transition ${
+            room.policies.isLocked
+              ? 'border-rose-500/45 bg-rose-500/18 text-rose-900 hover:bg-rose-500/25'
+              : 'glass-btn-secondary text-slate-900'
+          }`}
         >
-          <Compass className="h-3.5 w-3.5 text-slate-600" /> Sync views
+          {room.policies.isLocked ? (
+            <>
+              <Unlock className="h-3.5 w-3.5" /> Unlock
+            </>
+          ) : (
+            <>
+              <Lock className="h-3.5 w-3.5 text-slate-600" /> Lock
+            </>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => client.sendHostAction('FORCE_SYNC_ALL')}
+          className="py-2 px-2 rounded-lg glass-btn-secondary text-slate-900 text-[11px] font-medium flex items-center justify-center gap-1 transition"
+        >
+          <Compass className="h-3.5 w-3.5 text-slate-600" /> Sync
         </button>
       </div>
+
+      {/* Removed / Banned Users */}
+      {room.policies.bannedUserIds && room.policies.bannedUserIds.length > 0 && (
+        <div className="rounded-xl glass-subpanel p-3 space-y-2">
+          <div className="text-xs font-semibold text-slate-900">
+            Removed users ({room.policies.bannedUserIds.length})
+          </div>
+          <div className="space-y-1.5">
+            {room.policies.bannedUserIds.map((uid) => (
+              <div
+                key={uid}
+                className="flex items-center justify-between gap-2 rounded-lg bg-white/15 px-2.5 py-1.5 text-[11px]"
+              >
+                <span className="font-mono text-slate-700 truncate">{uid.slice(0, 12)}…</span>
+                <button
+                  type="button"
+                  onClick={() => client.sendHostAction('UNBAN_USER', { authUserId: uid })}
+                  className="px-2 py-0.5 rounded glass-btn-secondary text-[10px] font-medium text-slate-900 shrink-0"
+                >
+                  Allow back
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Meeting End Time Authorization */}
       <div className="rounded-xl glass-subpanel p-3 space-y-2">

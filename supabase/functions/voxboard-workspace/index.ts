@@ -114,7 +114,7 @@ Deno.serve(async (req: Request) => {
           const myRole = roleByRoom.get(r.id);
           const isController = isHost || myRole === 'HOST' || myRole === 'CO_HOST';
 
-          const [{ data: msgs }, logsRes, { count: partCount }] = await Promise.all([
+          const [{ data: msgs }, logsRes, { count: partCount }, { data: mFiles }] = await Promise.all([
             auth.userClient
               .from('chat_messages')
               .select('id, room_id, sender_participant_id, sender_name, sender_role, content, is_decision, created_at')
@@ -133,6 +133,11 @@ Deno.serve(async (req: Request) => {
               .from('participants')
               .select('*', { count: 'exact', head: true })
               .eq('room_id', r.id),
+            auth.userClient
+              .from('meeting_files')
+              .select('id, workspace, title, owner_user_id, owner_name, updated_at')
+              .eq('room_id', r.id)
+              .order('updated_at', { ascending: false }),
           ]);
 
           return {
@@ -162,6 +167,15 @@ Deno.serve(async (req: Request) => {
               action: l.action,
               details: l.details,
               createdAt: new Date(String(l.created_at)).getTime(),
+            })),
+            meetingFiles: (mFiles ?? []).map((f) => ({
+              id: String(f.id),
+              workspace: f.workspace === 'slides' ? 'slides' : 'doc',
+              title: String(f.title ?? 'Untitled'),
+              ownerAuthUserId: String(f.owner_user_id ?? ''),
+              ownerName: String(f.owner_name ?? 'User'),
+              updatedAt: new Date(String(f.updated_at)).getTime(),
+              canDelete: isHost || String(f.owner_user_id ?? '') === userId,
             })),
           };
         })
@@ -259,6 +273,80 @@ Deno.serve(async (req: Request) => {
       });
       if (error) throw error;
       return jsonResponse(req, { preset }, 201);
+    }
+
+    if (action === 'file_delete') {
+      const rlDel = await consumeRateLimit(admin, `ef:file:delete:${userId}`, 60_000, 30, true);
+      if (!rlDel.allowed) {
+        return jsonResponse(
+          req,
+          { error: 'Too many file delete requests. Please slow down.' },
+          429,
+          { 'Retry-After': String(rlDel.retryAfterSec) }
+        );
+      }
+
+      const fileId = String(body.fileId ?? '').trim();
+      if (!fileId || fileId.length > 64) {
+        return jsonResponse(req, { error: 'Valid file ID is required.' }, 400);
+      }
+
+      const { data: fileRow } = await admin
+        .from('meeting_files')
+        .select('id, room_id, workspace, owner_user_id')
+        .eq('id', fileId)
+        .maybeSingle();
+      if (!fileRow) {
+        return jsonResponse(req, { error: 'File not found.' }, 404);
+      }
+
+      const roomId = String(fileRow.room_id);
+      const { data: roomRow } = await admin
+        .from('rooms')
+        .select('id, host_user_id, status')
+        .eq('id', roomId)
+        .maybeSingle();
+      if (!roomRow) {
+        return jsonResponse(req, { error: 'Meeting not found.' }, 404);
+      }
+
+      const isHost = String(roomRow.host_user_id) === userId;
+      const isOwner = String(fileRow.owner_user_id ?? '') === userId;
+      if (!isHost && !isOwner) {
+        return jsonResponse(
+          req,
+          { error: 'Only the file owner or meeting host can delete this file.' },
+          403
+        );
+      }
+
+      if (roomRow.status === 'ACTIVE') {
+        const { count: siblingCount } = await admin
+          .from('meeting_files')
+          .select('id', { count: 'exact', head: true })
+          .eq('room_id', roomId)
+          .eq('workspace', String(fileRow.workspace));
+        if ((siblingCount ?? 0) <= 1) {
+          return jsonResponse(
+            req,
+            {
+              error: `At least one ${
+                fileRow.workspace === 'slides' ? 'PPT' : 'Word'
+              } file must remain while the meeting is active. Delete the meeting instead to remove all files.`,
+            },
+            409
+          );
+        }
+      }
+
+      const { error: delErr } = await admin
+        .from('meeting_files')
+        .delete()
+        .eq('id', fileId)
+        .eq('room_id', roomId);
+      if (delErr) throw delErr;
+
+      return jsonResponse(req, { ok: true, deletedFileId: fileId, roomId });
     }
 
     if (action === 'presets_delete') {

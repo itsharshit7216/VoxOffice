@@ -33,6 +33,7 @@ export function ParticipantsPanel({
   onAddPeople,
 }: ParticipantsPanelProps) {
   const [query, setQuery] = useState('');
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const isController = self.role === 'HOST' || self.role === 'CO_HOST';
   const isPrimaryHost = self.role === 'HOST';
 
@@ -60,6 +61,12 @@ export function ParticipantsPanel({
             className="w-full rounded-lg glass-input pl-8 pr-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-500 transition"
           />
         </div>
+        <span
+          title="Room participant capacity (optimized for peer-to-peer audio and video)"
+          className="shrink-0 rounded-md glass-subpanel px-2 py-1 text-[10px] font-semibold text-slate-700"
+        >
+          {room.participants.length}/12
+        </span>
         {onAddPeople && (
           <button
             type="button"
@@ -293,16 +300,38 @@ export function ParticipantsPanel({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        client.sendHostAction('KICK_PARTICIPANT', { targetUserId: p.id })
-                      }
-                      className="ml-auto p-1 rounded hover:bg-rose-500/15 text-slate-600 hover:text-rose-700 transition"
-                      title="Remove from Meeting"
-                    >
-                      <UserMinus className="h-3.5 w-3.5" />
-                    </button>
+                    {confirmRemoveId === p.id ? (
+                      <div className="ml-auto flex items-center gap-1">
+                        <span className="text-[10px] font-medium text-rose-700">Remove?</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            client.sendHostAction('KICK_PARTICIPANT', { targetUserId: p.id });
+                            setConfirmRemoveId(null);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-medium transition"
+                        >
+                          Yes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveId(null)}
+                          className="px-1.5 py-0.5 rounded glass-btn-secondary text-slate-800 text-[10px] transition"
+                        >
+                          No
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveId(p.id)}
+                        className="ml-auto p-1 rounded hover:bg-rose-500/15 text-slate-600 hover:text-rose-700 transition"
+                        title="Remove from Meeting"
+                        aria-label={`Remove ${p.name} from meeting`}
+                      >
+                        <UserMinus className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

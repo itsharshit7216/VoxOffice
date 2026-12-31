@@ -6,6 +6,11 @@ import { consumeRateLimit } from '../_shared/rateLimit.ts';
 import { extractClientIp, handlePreflight, jsonResponse } from '../_shared/security.ts';
 import { authenticateRequest, createAdminClient } from '../_shared/supabase.ts';
 
+const MAX_ROOM_PARTICIPANTS = (() => {
+  const raw = Number(Deno.env.get('MAX_ROOM_PARTICIPANTS') ?? '');
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 12;
+})();
+
 const COLLAB_COLORS = [
   '#2563eb',
   '#059669',
@@ -401,6 +406,18 @@ Deno.serve(async (req: Request) => {
       }
 
       const roomId = String(roomRow.id);
+      const policies = (roomRow.policies_json ?? {}) as Record<string, unknown>;
+      const bannedIds = Array.isArray(policies.bannedUserIds)
+        ? policies.bannedUserIds.map((v) => String(v))
+        : [];
+      if (bannedIds.includes(userId)) {
+        return jsonResponse(
+          req,
+          { error: 'You were removed from this meeting by the host.' },
+          403
+        );
+      }
+
       const { data: existingPart } = await admin
         .from('participants')
         .select('*')
@@ -425,9 +442,21 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      const policies = (roomRow.policies_json ?? {}) as Record<string, unknown>;
       if (policies.isLocked) {
         return jsonResponse(req, { error: 'Meeting is locked by the host.' }, 423);
+      }
+
+      // Check capacity before waiting-room/insert so P2P WebRTC mesh stays within benchmarked limit (12).
+      const { count: currentCount } = await admin
+        .from('participants')
+        .select('*', { count: 'exact', head: true })
+        .eq('room_id', roomId);
+      if ((currentCount ?? 0) >= MAX_ROOM_PARTICIPANTS) {
+        return jsonResponse(
+          req,
+          { error: `Meeting is full (maximum ${MAX_ROOM_PARTICIPANTS} participants).` },
+          409
+        );
       }
 
       if (roomRow.has_passcode) {
@@ -505,10 +534,6 @@ Deno.serve(async (req: Request) => {
       // Never allow self-requested HOST / CO_HOST / PRESENTER roles
       const role = body.requestedRole === 'VIEWER' ? 'VIEWER' : 'EDITOR';
       const isEditorCapable = role !== 'VIEWER';
-      const { count: currentCount } = await admin
-        .from('participants')
-        .select('*', { count: 'exact', head: true })
-        .eq('room_id', roomId);
 
       const participantId = `usr-${crypto.randomUUID().slice(0, 10)}`;
       const color = COLLAB_COLORS[(currentCount ?? 0) % COLLAB_COLORS.length];
@@ -635,6 +660,55 @@ Deno.serve(async (req: Request) => {
         return jsonResponse(req, { url: null, available: false });
       }
       return jsonResponse(req, { url: signed.signedUrl, expiresIn: 60, available: true });
+    }
+
+    if (action === 'delete') {
+      const rl = await consumeRateLimit(admin, `ef:room:delete:${userId}`, 60_000, 20, true);
+      if (!rl.allowed) {
+        return jsonResponse(
+          req,
+          { error: 'Too many delete requests. Please slow down.', retryAfterSec: rl.retryAfterSec },
+          429,
+          { 'Retry-After': String(rl.retryAfterSec) }
+        );
+      }
+
+      const code = String(body.code ?? '').trim().toUpperCase();
+      if (!code || code.length > 32) {
+        return jsonResponse(req, { error: 'Valid room code is required.' }, 400);
+      }
+
+      const { data: roomRow } = await admin
+        .from('rooms')
+        .select('id, code, host_user_id')
+        .ilike('code', code)
+        .maybeSingle();
+      if (!roomRow) {
+        return jsonResponse(req, { error: 'Meeting not found.' }, 404);
+      }
+      if (roomRow.host_user_id !== userId) {
+        return jsonResponse(req, { error: 'Only the meeting host can delete this meeting.' }, 403);
+      }
+
+      const roomId = String(roomRow.id);
+      try {
+        await admin.storage
+          .from('room-exports')
+          .remove([`${roomId}/document.docx`, `${roomId}/slides.pptx`]);
+      } catch {
+        // Best-effort storage cleanup
+      }
+
+      // ON DELETE CASCADE removes participants, room_documents, meeting_files,
+      // chat_messages, audit_logs, and private.room_secrets automatically.
+      const { error: delErr } = await admin
+        .from('rooms')
+        .delete()
+        .eq('id', roomId)
+        .eq('host_user_id', userId);
+      if (delErr) throw delErr;
+
+      return jsonResponse(req, { ok: true, deletedRoomId: roomId, code: String(roomRow.code) });
     }
 
     return jsonResponse(req, { error: 'Unknown action.' }, 400);

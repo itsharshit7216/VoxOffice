@@ -4,6 +4,7 @@ export interface AudioPreferences {
   defaultCameraDeviceId: string;
   joinMuted: boolean;
   joinCameraOff: boolean;
+  audioOnlyMode: boolean;
   soundEnabled: boolean;
   pushToTalk: boolean;
 }
@@ -16,6 +17,7 @@ const DEFAULT_PREFS: AudioPreferences = {
   defaultCameraDeviceId: '',
   joinMuted: true,
   joinCameraOff: true,
+  audioOnlyMode: false,
   soundEnabled: true,
   pushToTalk: true,
 };
@@ -34,6 +36,7 @@ export function getAudioPreferences(): AudioPreferences {
         typeof parsed.defaultCameraDeviceId === 'string' ? parsed.defaultCameraDeviceId : '',
       joinMuted: typeof parsed.joinMuted === 'boolean' ? parsed.joinMuted : true,
       joinCameraOff: typeof parsed.joinCameraOff === 'boolean' ? parsed.joinCameraOff : true,
+      audioOnlyMode: typeof parsed.audioOnlyMode === 'boolean' ? parsed.audioOnlyMode : false,
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       pushToTalk: typeof parsed.pushToTalk === 'boolean' ? parsed.pushToTalk : true,
     };

@@ -27,6 +27,7 @@ export interface RoomPolicies {
   priorityAudioDucking: boolean;
   allowParticipantTools?: boolean;
   toolsPermissionOverrides?: Record<string, boolean>;
+  bannedUserIds?: string[];
   durationHours?: 1 | 2 | 3 | null;
   scheduledEndAt?: number | null;
 }

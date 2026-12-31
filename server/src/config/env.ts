@@ -115,6 +115,9 @@ export const env = {
   RATE_LIMIT_HEAVY_MAX: parsePositiveInt(process.env.RATE_LIMIT_HEAVY_MAX, 15),
   WS_UPGRADE_RATE_MAX: parsePositiveInt(process.env.WS_UPGRADE_RATE_MAX, 25),
   WS_MSG_BURST_MAX: parsePositiveInt(process.env.WS_MSG_BURST_MAX, 60),
+  // Benchmarked P2P full-mesh ceiling: at 12 users (33 RTCPeerConnections/user),
+  // video uses ~4.95 Mbps/dir at 360p (2.20 Mbps at 240p, 0.99 Mbps at 180p, 0.35 Mbps audio-only).
+  MAX_ROOM_PARTICIPANTS: parsePositiveInt(process.env.MAX_ROOM_PARTICIPANTS, 12),
 } as const;
 
 if (!env.SUPABASE_URL || !env.SUPABASE_PUBLISHABLE_KEY) {

@@ -7,6 +7,7 @@ import {
   createHostPreset,
   createMeetingRoom,
   deleteHostPreset,
+  deleteUserAccount,
   fetchCurrentUser,
   fetchHostPresets,
   updateProfilePreferences,
@@ -24,6 +25,8 @@ import { subscribeToSupabaseTables } from '@/services/supabase';
 import type { HostPreset, RoomPolicies, RoomSnapshot, WorkspaceTab } from '@/types';
 
 interface SystemPageProps {
+  userEmail?: string;
+  onAccountDeleted?: () => void;
   onEnteredRoom: (session: {
     token: string;
     participantId: string;
@@ -41,7 +44,7 @@ const DEFAULT_POLICIES: RoomPolicies = {
   priorityAudioDucking: true,
 };
 
-export function SystemPage({ onEnteredRoom }: SystemPageProps) {
+export function SystemPage({ userEmail = '', onAccountDeleted, onEnteredRoom }: SystemPageProps) {
   // Audio & Controls state
   const [prefs, setPrefs] = useState(getAudioPreferences);
   const [devices, setDevices] = useState<AudioDeviceOption[]>([]);
@@ -69,6 +72,10 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
   const [policies, setPolicies] = useState<RoomPolicies>(DEFAULT_POLICIES);
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetError, setPresetError] = useState<string | null>(null);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [confirmEmail, setConfirmEmail] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
 
   const stopMicTest = () => {
     if (timerRef.current !== null) {
@@ -250,6 +257,23 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
       setPresetError(err instanceof Error ? err.message : 'Failed to delete preset');
     } finally {
       setDeletingPresetId(null);
+    }
+  };
+
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setDeleteAccountError(null);
+    setDeletingAccount(true);
+    try {
+      await deleteUserAccount(confirmEmail);
+      setDeleteModalOpen(false);
+      onAccountDeleted?.();
+    } catch (err) {
+      setDeleteAccountError(
+        err instanceof Error ? err.message : 'Unable to delete account.'
+      );
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -606,7 +630,101 @@ export function SystemPage({ onEnteredRoom }: SystemPageProps) {
             )}
           </div>
         </section>
+
+        {/* Danger Zone: Account & Data Deletion */}
+        <section id="account" className="rounded-2xl border border-rose-500/35 bg-rose-500/10 backdrop-blur-md overflow-hidden">
+          <div className="px-5 py-3 border-b border-rose-500/25 flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-rose-900">Danger zone — Account &amp; Data</h2>
+            {userEmail && <span className="text-[11px] font-mono text-rose-800">{userEmail}</span>}
+          </div>
+          <div className="p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="space-y-1 max-w-xl">
+              <div className="text-xs font-semibold text-slate-900">Delete your account</div>
+              <p className="text-[11px] text-slate-700 leading-relaxed">
+                Permanently deletes your profile, saved host presets, all meetings you host, all
+                files you own, and exported archives. This action cannot be undone.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmEmail('');
+                setDeleteAccountError(null);
+                setDeleteModalOpen(true);
+              }}
+              className="shrink-0 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete account
+            </button>
+          </div>
+        </section>
       </div>
+
+      {deleteModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/30 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete account confirmation"
+        >
+          <form
+            onSubmit={(e) => void handleDeleteAccount(e)}
+            className="w-full max-w-md rounded-2xl glass-panel p-5 space-y-4 shadow-xl"
+          >
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-rose-900">Permanently delete account?</h2>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                Type <strong className="font-mono text-slate-900">{userEmail}</strong> to confirm
+                permanent deletion of your account, hosted meetings, and files.
+              </p>
+            </div>
+            {deleteAccountError && (
+              <div className="rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 py-2 text-xs text-rose-800">
+                {deleteAccountError}
+              </div>
+            )}
+            <input
+              type="email"
+              required
+              autoFocus
+              value={confirmEmail}
+              onChange={(e) => setConfirmEmail(e.target.value)}
+              placeholder={userEmail || 'Enter your email'}
+              className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingAccount}
+                onClick={() => setDeleteModalOpen(false)}
+                className="px-3 py-1.5 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  deletingAccount ||
+                  !userEmail ||
+                  confirmEmail.trim().toLowerCase() !== userEmail.trim().toLowerCase()
+                }
+                className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 transition"
+              >
+                {deletingAccount ? (
+                  <>
+                    <LoadingSpinner className="h-3.5 w-3.5" /> Deleting...
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-3.5 w-3.5" /> Delete permanently
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

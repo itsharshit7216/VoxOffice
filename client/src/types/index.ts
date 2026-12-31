@@ -22,6 +22,7 @@ export interface RoomPolicies {
   priorityAudioDucking: boolean;
   allowParticipantTools?: boolean;
   toolsPermissionOverrides?: Record<string, boolean>;
+  bannedUserIds?: string[];
   durationHours?: 1 | 2 | 3 | null;
   scheduledEndAt?: number | null;
 }
@@ -266,6 +267,16 @@ export interface WorkspaceFileEntry {
   updatedAt: number;
 }
 
+export interface HistoryMeetingFile {
+  id: string;
+  workspace: WorkspaceTab;
+  title: string;
+  ownerAuthUserId: string;
+  ownerName: string;
+  updatedAt: number;
+  canDelete: boolean;
+}
+
 export interface MeetingHistoryEntry {
   roomId: string;
   code: string;
@@ -278,6 +289,7 @@ export interface MeetingHistoryEntry {
   participantCount: number;
   decisions: ChatMessage[];
   auditLogs: AuditEntry[];
+  meetingFiles?: HistoryMeetingFile[];
 }
 
 export interface LaserCursor {

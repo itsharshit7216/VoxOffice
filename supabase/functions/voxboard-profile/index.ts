@@ -72,11 +72,97 @@ Deno.serve(async (req: Request) => {
     // PATCH or POST (supports supabase.functions.invoke)
     const body = (await req.json().catch(() => ({}))) as {
       action?: string;
+      confirmEmail?: unknown;
       displayName?: unknown;
       defaultMicDeviceId?: unknown;
       joinMuted?: unknown;
       pushToTalk?: unknown;
     };
+
+    if (req.method === 'POST' && body.action === 'delete_account') {
+      const delRl = await consumeRateLimit(
+        admin,
+        `ef:profile:delete:${auth.authUser.userId}`,
+        600_000,
+        5,
+        true
+      );
+      if (!delRl.allowed) {
+        return jsonResponse(
+          req,
+          { error: 'Too many account deletion attempts. Please try again later.' },
+          429,
+          { 'Retry-After': String(delRl.retryAfterSec) }
+        );
+      }
+
+      const confirmEmail =
+        typeof body.confirmEmail === 'string' ? body.confirmEmail.trim().toLowerCase() : '';
+      const actualEmail = auth.authUser.email.trim().toLowerCase();
+      if (!confirmEmail || confirmEmail !== actualEmail) {
+        return jsonResponse(
+          req,
+          { error: 'Please type your exact account email address to confirm deletion.' },
+          400
+        );
+      }
+
+      const uid = auth.authUser.userId;
+
+      // 1. Delete storage exports & all rooms hosted by this user (cascades child tables & room_secrets)
+      const { data: hostedRooms } = await admin
+        .from('rooms')
+        .select('id')
+        .eq('host_user_id', uid);
+      const hostedIds = (hostedRooms ?? []).map((r) => String(r.id));
+      if (hostedIds.length > 0) {
+        const exportPaths = hostedIds.flatMap((id) => [
+          `${id}/document.docx`,
+          `${id}/slides.pptx`,
+        ]);
+        try {
+          await admin.storage.from('room-exports').remove(exportPaths);
+        } catch {
+          // Best-effort storage cleanup; continue account deletion
+        }
+        const { error: roomsErr } = await admin
+          .from('rooms')
+          .delete()
+          .eq('host_user_id', uid);
+        if (roomsErr) throw roomsErr;
+      }
+
+      // 2. Delete user-owned files, presets, participant memberships, and profile row
+      const { error: filesErr } = await admin
+        .from('meeting_files')
+        .delete()
+        .eq('owner_user_id', uid);
+      if (filesErr) throw filesErr;
+
+      const { error: presetsErr } = await admin
+        .from('host_presets')
+        .delete()
+        .eq('user_id', uid);
+      if (presetsErr) throw presetsErr;
+
+      const { error: partsErr } = await admin
+        .from('participants')
+        .delete()
+        .eq('user_id', uid);
+      if (partsErr) throw partsErr;
+
+      const { error: profErr } = await admin
+        .from('profiles')
+        .delete()
+        .eq('id', uid);
+      if (profErr) throw profErr;
+
+      // 3. Permanently remove Supabase Auth user
+      const { error: authDelErr } = await admin.auth.admin.deleteUser(uid);
+      if (authDelErr) throw authDelErr;
+
+      return jsonResponse(req, { ok: true });
+    }
 
     if (req.method === 'POST' && body.action === 'get') {
       const { data: existing, error: selErr } = await auth.userClient

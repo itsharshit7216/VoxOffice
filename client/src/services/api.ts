@@ -385,6 +385,27 @@ export async function deleteHostPreset(id: string): Promise<void> {
   });
 }
 
+export async function deleteWorkspaceFile(fileId: string): Promise<void> {
+  await invokeEdgeFunction<{ ok: boolean }>('voxboard-workspace', {
+    action: 'file_delete',
+    fileId,
+  });
+}
+
+export async function deleteMeetingRoom(code: string): Promise<void> {
+  await invokeEdgeFunction<{ ok: boolean }>('voxboard-rooms', {
+    action: 'delete',
+    code: code.trim().toUpperCase(),
+  });
+}
+
+export async function deleteUserAccount(confirmEmail: string): Promise<void> {
+  await invokeEdgeFunction<{ ok: boolean }>('voxboard-profile', {
+    action: 'delete_account',
+    confirmEmail: confirmEmail.trim().toLowerCase(),
+  });
+}
+
 export async function importDocxFile(
   code: string,
   roomToken: string,

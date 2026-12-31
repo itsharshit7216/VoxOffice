@@ -5,9 +5,117 @@ export interface CameraDeviceInfo {
   label: string;
 }
 
+export type VideoQualityTier = 'high' | 'medium' | 'low';
+
+export interface VideoQualityProfile {
+  tier: VideoQualityTier;
+  shortLabel: string;
+  label: string;
+  maxBitrate: number;
+  maxFramerate: number;
+  scaleResolutionDownBy: number;
+}
+
+export const VIDEO_QUALITY_PROFILES: Record<VideoQualityTier, VideoQualityProfile> = {
+  high: {
+    tier: 'high',
+    shortLabel: '360p',
+    label: 'Standard (360p · 24fps)',
+    maxBitrate: 450_000,
+    maxFramerate: 24,
+    scaleResolutionDownBy: 1,
+  },
+  medium: {
+    tier: 'medium',
+    shortLabel: '240p',
+    label: 'Balanced (240p · 15fps)',
+    maxBitrate: 200_000,
+    maxFramerate: 15,
+    scaleResolutionDownBy: 1.5,
+  },
+  low: {
+    tier: 'low',
+    shortLabel: '180p',
+    label: 'Data Saver (180p · 10fps)',
+    maxBitrate: 90_000,
+    maxFramerate: 10,
+    scaleResolutionDownBy: 2,
+  },
+};
+
+export interface NetworkQualityMetrics {
+  rttMs?: number | null;
+  packetLossRatio?: number | null;
+  effectiveType?: string | null;
+  saveData?: boolean;
+  downlinkMbps?: number | null;
+}
+
+const TIER_RANK: Record<VideoQualityTier, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+};
+
+export function selectQualityTier(metrics: NetworkQualityMetrics): {
+  tier: VideoQualityTier;
+  reason: string | null;
+} {
+  if (metrics.saveData) {
+    return { tier: 'low', reason: 'Data saver enabled' };
+  }
+  const eff = (metrics.effectiveType || '').toLowerCase();
+  if (eff === 'slow-2g' || eff === '2g') {
+    return { tier: 'low', reason: `Slow network (${eff})` };
+  }
+  if (typeof metrics.packetLossRatio === 'number' && metrics.packetLossRatio >= 0.08) {
+    return { tier: 'low', reason: 'High packet loss' };
+  }
+  if (typeof metrics.rttMs === 'number' && metrics.rttMs >= 450) {
+    return { tier: 'low', reason: 'High latency' };
+  }
+  if (
+    typeof metrics.downlinkMbps === 'number' &&
+    metrics.downlinkMbps > 0 &&
+    metrics.downlinkMbps < 0.7
+  ) {
+    return { tier: 'low', reason: 'Low bandwidth' };
+  }
+
+  if (eff === '3g') {
+    return { tier: 'medium', reason: '3G connection' };
+  }
+  if (typeof metrics.packetLossRatio === 'number' && metrics.packetLossRatio >= 0.03) {
+    return { tier: 'medium', reason: 'Moderate packet loss' };
+  }
+  if (typeof metrics.rttMs === 'number' && metrics.rttMs >= 220) {
+    return { tier: 'medium', reason: 'Elevated latency' };
+  }
+  if (
+    typeof metrics.downlinkMbps === 'number' &&
+    metrics.downlinkMbps > 0 &&
+    metrics.downlinkMbps < 1.8
+  ) {
+    return { tier: 'medium', reason: 'Limited bandwidth' };
+  }
+
+  return { tier: 'high', reason: null };
+}
+
+interface NetworkInformationLike {
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+  saveData?: boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
 interface CameraPeerEntry {
   pc: RTCPeerConnection;
   pendingCandidates: RTCIceCandidateInit[];
+  lastPacketsLost?: number;
+  lastPacketsSent?: number;
 }
 
 export function describeCameraError(err: unknown): {
@@ -85,6 +193,9 @@ export async function listCameraDevices(): Promise<CameraDeviceInfo[]> {
     }));
 }
 
+const STATS_INTERVAL_MS = 4_000;
+const UPGRADE_HEALTHY_SAMPLES_REQUIRED = 3;
+
 export class CameraManager {
   private client: RoomRealtimeClient;
   private selfId: string;
@@ -93,8 +204,13 @@ export class CameraManager {
   // and stopping your own camera keeps remote participants' videos visible.
   private sendPeers = new Map<string, CameraPeerEntry>();
   private recvPeers = new Map<string, CameraPeerEntry>();
+  private audioOnly = false;
+  private qualityTier: VideoQualityTier = 'high';
+  private healthyStreak = 0;
+  private monitorTimer: ReturnType<typeof setInterval> | null = null;
   private onLocalStream?: (stream: MediaStream | null) => void;
   private onRemoteStream?: (userId: string, stream: MediaStream | null) => void;
+  private onQualityChange?: (tier: VideoQualityTier, reason: string | null) => void;
 
   constructor(
     client: RoomRealtimeClient,
@@ -102,19 +218,79 @@ export class CameraManager {
     callbacks: {
       onLocalStream?: (stream: MediaStream | null) => void;
       onRemoteStream?: (userId: string, stream: MediaStream | null) => void;
+      onQualityChange?: (tier: VideoQualityTier, reason: string | null) => void;
     }
   ) {
     this.client = client;
     this.selfId = selfId;
     this.onLocalStream = callbacks.onLocalStream;
     this.onRemoteStream = callbacks.onRemoteStream;
+    this.onQualityChange = callbacks.onQualityChange;
+
+    const conn = this.getNetworkConnection();
+    if (conn) {
+      this.applyNetworkMetrics(this.readConnectionMetrics(conn));
+      conn.addEventListener?.('change', this.handleNetworkConnectionChange);
+    }
   }
 
   public isActive(): boolean {
     return Boolean(this.localStream);
   }
 
+  public isAudioOnly(): boolean {
+    return this.audioOnly;
+  }
+
+  public getQualityTier(): VideoQualityTier {
+    return this.qualityTier;
+  }
+
+  public setAudioOnly(enabled: boolean, activeVideoPeerIds: string[] = []): void {
+    if (this.audioOnly === enabled) return;
+    this.audioOnly = enabled;
+    if (enabled) {
+      this.stopCamera();
+      this.closeAllRecvPeers();
+      return;
+    }
+    // Request fresh camera offers from peers whose video is already active
+    for (const peerId of activeVideoPeerIds) {
+      if (peerId !== this.selfId && !this.recvPeers.has(peerId)) {
+        this.client.sendWebRtcSignal(peerId, {
+          channel: 'camera',
+          role: 'rx',
+          type: 'request-offer',
+        });
+      }
+    }
+  }
+
+  public applyNetworkMetrics(metrics: NetworkQualityMetrics): VideoQualityTier {
+    const decision = selectQualityTier(metrics);
+    const currentRank = TIER_RANK[this.qualityTier];
+    const nextRank = TIER_RANK[decision.tier];
+
+    if (nextRank < currentRank) {
+      // Downgrade immediately on slow/lossy networks so voice and slides stay smooth
+      this.healthyStreak = 0;
+      this.setQualityTier(decision.tier, decision.reason);
+    } else if (nextRank > currentRank) {
+      // Require consecutive healthy samples before stepping back up to avoid flapping
+      this.healthyStreak += 1;
+      if (this.healthyStreak >= UPGRADE_HEALTHY_SAMPLES_REQUIRED) {
+        this.healthyStreak = 0;
+        const stepUp: VideoQualityTier = currentRank === 0 ? 'medium' : 'high';
+        this.setQualityTier(stepUp, null);
+      }
+    } else {
+      this.healthyStreak = 0;
+    }
+    return this.qualityTier;
+  }
+
   public async startCamera(peerIds: string[], deviceId?: string): Promise<boolean> {
+    if (this.audioOnly) return false;
     const { stream } = await acquireCameraStream(deviceId);
     this.stopLocalOnly();
     this.closeAllSendPeers();
@@ -129,6 +305,7 @@ export class CameraManager {
 
     this.onLocalStream?.(stream);
     this.client.sendCameraState(true);
+    this.startQualityMonitor();
 
     for (const peerId of peerIds) {
       if (peerId !== this.selfId) {
@@ -139,13 +316,13 @@ export class CameraManager {
   }
 
   public async switchDevice(deviceId: string, peerIds: string[]): Promise<void> {
-    if (!this.localStream) return;
+    if (!this.localStream || this.audioOnly) return;
     await this.startCamera(peerIds, deviceId);
   }
 
   public connectToPeers(peerIds: string[]): void {
     const stream = this.localStream;
-    if (!stream) return;
+    if (!stream || this.audioOnly) return;
     for (const peerId of peerIds) {
       if (peerId === this.selfId || this.sendPeers.has(peerId)) continue;
       void this.sendOfferToPeer(peerId, stream);
@@ -153,7 +330,7 @@ export class CameraManager {
   }
 
   public async handlePeerJoined(peerId: string): Promise<void> {
-    if (!this.localStream || peerId === this.selfId) return;
+    if (!this.localStream || this.audioOnly || peerId === this.selfId) return;
     await this.sendOfferToPeer(peerId, this.localStream);
   }
 
@@ -176,6 +353,7 @@ export class CameraManager {
   }
 
   public stopCamera(): void {
+    this.stopQualityMonitor();
     const hadStream = Boolean(this.localStream);
     this.stopLocalOnly();
     this.closeAllSendPeers();
@@ -189,13 +367,22 @@ export class CameraManager {
     const signal = rawSignal as {
       channel?: string;
       role?: 'tx' | 'rx';
-      type?: 'offer' | 'answer' | 'ice';
+      type?: 'offer' | 'answer' | 'ice' | 'request-offer';
       sdp?: RTCSessionDescriptionInit;
       candidate?: RTCIceCandidateInit;
     };
     if (signal?.channel !== 'camera') return;
 
+    if (signal.type === 'request-offer') {
+      if (this.localStream && !this.audioOnly) {
+        await this.sendOfferToPeer(fromUserId, this.localStream);
+      }
+      return;
+    }
+
     if (signal.type === 'offer' && signal.sdp) {
+      // Drop incoming video offers in audio-only mode to save download bandwidth
+      if (this.audioOnly) return;
       const existing = this.recvPeers.get(fromUserId);
       if (existing) {
         existing.pc.close();
@@ -224,6 +411,7 @@ export class CameraManager {
       }
       entry.pendingCandidates = [];
     } else if (signal.type === 'ice' && signal.candidate) {
+      if (this.audioOnly && signal.role !== 'rx') return;
       // Candidates from remote sender ('tx') belong to our recvPeer; candidates from remote receiver ('rx') belong to our sendPeer.
       const map = signal.role === 'rx' ? this.sendPeers : this.recvPeers;
       const entry = map.get(fromUserId);
@@ -234,6 +422,143 @@ export class CameraManager {
         entry.pendingCandidates.push(signal.candidate);
       }
     }
+  }
+
+  private setQualityTier(nextTier: VideoQualityTier, reason: string | null): void {
+    if (this.qualityTier === nextTier) return;
+    this.qualityTier = nextTier;
+    this.onQualityChange?.(nextTier, reason);
+    for (const entry of this.sendPeers.values()) {
+      void this.applyQualityToPeer(entry.pc, nextTier);
+    }
+  }
+
+  private async applyQualityToPeer(
+    pc: RTCPeerConnection,
+    tier: VideoQualityTier
+  ): Promise<void> {
+    if (typeof pc.getSenders !== 'function') return;
+    const profile = VIDEO_QUALITY_PROFILES[tier];
+    for (const sender of pc.getSenders()) {
+      if (sender.track?.kind !== 'video') continue;
+      try {
+        if (typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+          continue;
+        }
+        const params = sender.getParameters();
+        const encodings: RTCRtpEncodingParameters[] =
+          Array.isArray(params.encodings) && params.encodings.length > 0
+            ? params.encodings
+            : [{}];
+        encodings[0] = {
+          ...encodings[0],
+          maxBitrate: profile.maxBitrate,
+          maxFramerate: profile.maxFramerate,
+          scaleResolutionDownBy: profile.scaleResolutionDownBy,
+        };
+        await sender.setParameters({
+          ...params,
+          encodings,
+        });
+      } catch {
+        // Older browsers may reject individual encoding constraints
+      }
+    }
+  }
+
+  private getNetworkConnection(): NetworkInformationLike | null {
+    const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: NetworkInformationLike }) : null;
+    return nav?.connection ?? null;
+  }
+
+  private readConnectionMetrics(conn: NetworkInformationLike): NetworkQualityMetrics {
+    return {
+      effectiveType: conn.effectiveType ?? null,
+      downlinkMbps: typeof conn.downlink === 'number' ? conn.downlink : null,
+      rttMs: typeof conn.rtt === 'number' ? conn.rtt : null,
+      saveData: Boolean(conn.saveData),
+    };
+  }
+
+  private handleNetworkConnectionChange = (): void => {
+    const conn = this.getNetworkConnection();
+    if (!conn) return;
+    this.applyNetworkMetrics(this.readConnectionMetrics(conn));
+  };
+
+  private startQualityMonitor(): void {
+    if (this.monitorTimer) return;
+    this.monitorTimer = setInterval(() => {
+      void this.sampleOutboundQuality();
+    }, STATS_INTERVAL_MS);
+  }
+
+  private stopQualityMonitor(): void {
+    if (this.monitorTimer) {
+      clearInterval(this.monitorTimer);
+      this.monitorTimer = null;
+    }
+  }
+
+  private async sampleOutboundQuality(): Promise<void> {
+    const conn = this.getNetworkConnection();
+    const baseMetrics = conn ? this.readConnectionMetrics(conn) : {};
+
+    let worstRttMs: number | null = typeof baseMetrics.rttMs === 'number' ? baseMetrics.rttMs : null;
+    let worstLossRatio: number | null = null;
+
+    for (const entry of this.sendPeers.values()) {
+      if (typeof entry.pc.getStats !== 'function') continue;
+      try {
+        const stats = await entry.pc.getStats();
+        let packetsSent: number | undefined;
+        let packetsLost: number | undefined;
+        stats.forEach((report) => {
+          const r = report as {
+            type?: string;
+            kind?: string;
+            mediaType?: string;
+            roundTripTime?: number;
+            packetsSent?: number;
+            packetsLost?: number;
+          };
+          const isVideo = !r.kind && !r.mediaType ? true : r.kind === 'video' || r.mediaType === 'video';
+          if (r.type === 'outbound-rtp' && isVideo && typeof r.packetsSent === 'number') {
+            packetsSent = r.packetsSent;
+          }
+          if (r.type === 'remote-inbound-rtp' && isVideo) {
+            if (typeof r.roundTripTime === 'number' && Number.isFinite(r.roundTripTime)) {
+              const rttMs = r.roundTripTime * 1000;
+              worstRttMs = worstRttMs === null ? rttMs : Math.max(worstRttMs, rttMs);
+            }
+            if (typeof r.packetsLost === 'number') {
+              packetsLost = r.packetsLost;
+            }
+          }
+        });
+
+        if (packetsSent !== undefined && packetsLost !== undefined) {
+          if (entry.lastPacketsSent !== undefined && entry.lastPacketsLost !== undefined) {
+            const deltaSent = packetsSent - entry.lastPacketsSent;
+            const deltaLost = Math.max(0, packetsLost - entry.lastPacketsLost);
+            if (deltaSent > 0) {
+              const ratio = deltaLost / (deltaSent + deltaLost);
+              worstLossRatio = worstLossRatio === null ? ratio : Math.max(worstLossRatio, ratio);
+            }
+          }
+          entry.lastPacketsSent = packetsSent;
+          entry.lastPacketsLost = packetsLost;
+        }
+      } catch {
+        // ignore transient getStats errors
+      }
+    }
+
+    this.applyNetworkMetrics({
+      ...baseMetrics,
+      rttMs: worstRttMs,
+      packetLossRatio: worstLossRatio,
+    });
   }
 
   private createSendPeer(peerId: string): CameraPeerEntry {
@@ -276,6 +601,7 @@ export class CameraManager {
     };
 
     pc.ontrack = (evt) => {
+      if (this.audioOnly) return;
       const stream = evt.streams[0] || new MediaStream([evt.track]);
       this.onRemoteStream?.(peerId, stream);
       evt.track.onended = () => {
@@ -296,6 +622,7 @@ export class CameraManager {
     for (const track of stream.getVideoTracks()) {
       entry.pc.addTrack(track, stream);
     }
+    await this.applyQualityToPeer(entry.pc, this.qualityTier);
     try {
       const offer = await entry.pc.createOffer();
       await entry.pc.setLocalDescription(offer);
@@ -321,6 +648,7 @@ export class CameraManager {
     for (const [peerId, entry] of this.recvPeers.entries()) {
       entry.pc.close();
       this.recvPeers.delete(peerId);
+      this.onRemoteStream?.(peerId, null);
     }
   }
 
@@ -334,6 +662,9 @@ export class CameraManager {
   }
 
   public destroy(): void {
+    this.stopQualityMonitor();
+    const conn = this.getNetworkConnection();
+    conn?.removeEventListener?.('change', this.handleNetworkConnectionChange);
     this.stopCamera();
     this.closeAllRecvPeers();
   }

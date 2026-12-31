@@ -281,6 +281,11 @@ export interface RoomRuntime {
   docAwareness: awarenessProtocol.Awareness;
   slidesAwareness: awarenessProtocol.Awareness;
   saveTimer: NodeJS.Timeout | null;
+  saveInFlight?: Promise<void> | null;
+  saveDirty?: boolean;
+  saveRetryCount?: number;
+  dirtyFileIds?: Set<string>;
+  pendingWrites?: Set<Promise<unknown>>;
   emptySince: number | null;
   emptyCloseTimer: NodeJS.Timeout | null;
   durationCloseTimer: NodeJS.Timeout | null;
@@ -289,6 +294,7 @@ export interface RoomRuntime {
 }
 
 export const EMPTY_ROOM_TIMEOUT_MS = env.EMPTY_ROOM_TIMEOUT_MS;
+export const MAX_ROOM_PARTICIPANTS = env.MAX_ROOM_PARTICIPANTS;
 export const REMOTE_PRESENCE_TTL_MS = 90_000;
 const DISCONNECT_GRACE_MS = 10_000;
 const PARTICIPANTS_SYNC_THROTTLE_MS = 1_500;
@@ -699,6 +705,15 @@ setRoomEventHandler((roomId, event) => {
   }
 });
 
+export function trackRoomWrite<T>(room: RoomRuntime, writePromise: Promise<T>): Promise<T> {
+  if (!room.pendingWrites) room.pendingWrites = new Set();
+  const tracked = writePromise.finally(() => {
+    room.pendingWrites?.delete(tracked);
+  });
+  room.pendingWrites.add(tracked);
+  return tracked;
+}
+
 export async function flushAllRoomsOnShutdown(): Promise<void> {
   const saves: Promise<void>[] = [];
   for (const room of activeRooms.values()) {
@@ -708,6 +723,11 @@ export async function flushAllRoomsOnShutdown(): Promise<void> {
     }
     if (room.status === 'ACTIVE') {
       saves.push(flushRoomYDocs(room).catch(() => {}));
+    }
+    if (room.pendingWrites && room.pendingWrites.size > 0) {
+      saves.push(
+        Promise.allSettled(Array.from(room.pendingWrites)).then(() => undefined)
+      );
     }
   }
   await Promise.all(saves);
@@ -1033,12 +1053,13 @@ export function effectiveCanSpeak(room: RoomRuntime, p: Participant): boolean {
   return p.canSpeak;
 }
 
-function scheduleRoomSave(room: RoomRuntime): void {
+function scheduleRoomSave(room: RoomRuntime, delayMs = 1500): void {
+  room.saveDirty = true;
   if (room.saveTimer) return;
   room.saveTimer = setTimeout(() => {
     room.saveTimer = null;
     void flushRoomYDocs(room);
-  }, 1500);
+  }, delayMs);
 }
 
 function getActiveFileId(room: RoomRuntime, workspace: WorkspaceTab): string | undefined {
@@ -1124,12 +1145,12 @@ async function syncActiveFileState(
   workspace: WorkspaceTab,
   sbOverride?: SbClient,
   explicitStateBytes?: Uint8Array
-): Promise<void> {
+): Promise<boolean> {
   if (!room.files) room.files = new Map();
   const activeId = getActiveFileId(room, workspace);
-  if (!activeId) return;
+  if (!activeId) return true;
   const rec = room.files.get(activeId);
-  if (!rec) return;
+  if (!rec) return true;
 
   const targetDoc = workspace === 'doc' ? room.docYdoc : room.slidesYdoc;
   const ctrl = getFileController(room.presenter, workspace);
@@ -1142,9 +1163,15 @@ async function syncActiveFileState(
   rec.updatedAt = Date.now();
 
   const sb = sbOverride ?? getPersistenceClient(room);
-  if (sb) {
-    await upsertMeetingFile(sb, rec);
+  if (!sb) return true;
+  const ok = await upsertMeetingFile(sb, rec);
+  if (!ok) {
+    if (!room.dirtyFileIds) room.dirtyFileIds = new Set();
+    room.dirtyFileIds.add(rec.id);
+  } else {
+    room.dirtyFileIds?.delete(rec.id);
   }
+  return ok;
 }
 
 export async function registerImportedMeetingFile(input: {
@@ -1214,7 +1241,7 @@ export async function registerImportedMeetingFile(input: {
 
   if (writerSb) {
     await upsertMeetingFile(writerSb, record);
-    void updateRoomGovernance(writerSb, room.id, { presenter: room.presenter });
+    void trackRoomWrite(room, updateRoomGovernance(writerSb, room.id, { presenter: room.presenter }));
   }
   void publishRoomEvent(room.id, { eventType: 'MEETING_FILES_UPDATED' });
   return record;
@@ -1267,7 +1294,7 @@ async function activateMeetingFile(
 
   const sb = sbOverride ?? getPersistenceClient(room);
   if (sb) {
-    void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+    void trackRoomWrite(room, updateRoomGovernance(sb, room.id, { presenter: room.presenter }));
   }
   await flushRoomYDocs(room, sb ?? undefined);
 }
@@ -1279,13 +1306,78 @@ export async function flushRoomYDocs(room: RoomRuntime, sbOverride?: SbClient): 
   }
   const sb = sbOverride ?? getPersistenceClient(room);
   if (!sb) return;
-  const docState = Y.encodeStateAsUpdate(room.docYdoc);
-  const slidesState = Y.encodeStateAsUpdate(room.slidesYdoc);
-  await saveYjsSnapshot(sb, room.id, docState, slidesState);
-  await Promise.all([
-    syncActiveFileState(room, 'doc', sb, docState),
-    syncActiveFileState(room, 'slides', sb, slidesState),
-  ]);
+
+  // Serialize flushes per room so an older snapshot can never finish after and overwrite a newer one.
+  room.saveDirty = true;
+  if (room.saveInFlight) {
+    await room.saveInFlight;
+    if (!room.saveDirty) return;
+  }
+
+  const runLoop = async (): Promise<void> => {
+    let lastFailed = false;
+    while (room.saveDirty) {
+      room.saveDirty = false;
+      const docState = Y.encodeStateAsUpdate(room.docYdoc);
+      const slidesState = Y.encodeStateAsUpdate(room.slidesYdoc);
+      const activeDocId = getActiveFileId(room, 'doc');
+      const activeSlidesId = getActiveFileId(room, 'slides');
+
+      const snapshotOk = await saveYjsSnapshot(sb, room.id, docState, slidesState);
+      const [docFileOk, slidesFileOk] = await Promise.all([
+        syncActiveFileState(room, 'doc', sb, docState),
+        syncActiveFileState(room, 'slides', sb, slidesState),
+      ]);
+
+      let dirtyFilesOk = true;
+      if (room.dirtyFileIds && room.dirtyFileIds.size > 0) {
+        const extraIds = Array.from(room.dirtyFileIds).filter(
+          (id) => id !== activeDocId && id !== activeSlidesId
+        );
+        const results = await Promise.all(
+          extraIds.map(async (id) => {
+            const rec = room.files?.get(id);
+            if (!rec) {
+              room.dirtyFileIds?.delete(id);
+              return true;
+            }
+            const ok = await upsertMeetingFile(sb, rec);
+            if (ok) room.dirtyFileIds?.delete(id);
+            return ok;
+          })
+        );
+        dirtyFilesOk = results.every(Boolean);
+      }
+
+      if (!snapshotOk || !docFileOk || !slidesFileOk || !dirtyFilesOk) {
+        lastFailed = true;
+        room.saveDirty = true;
+        break;
+      }
+      room.saveRetryCount = 0;
+    }
+
+    if (lastFailed) {
+      const attempt = Math.min(4, (room.saveRetryCount ?? 0) + 1);
+      room.saveRetryCount = attempt;
+      const retryDelayMs = Math.min(15_000, 3_000 * Math.pow(2, attempt - 1));
+      if (!room.saveTimer) {
+        room.saveTimer = setTimeout(() => {
+          room.saveTimer = null;
+          void flushRoomYDocs(room);
+        }, retryDelayMs);
+        room.saveTimer.unref?.();
+      }
+    }
+  };
+
+  const promise = runLoop().finally(() => {
+    if (room.saveInFlight === promise) {
+      room.saveInFlight = null;
+    }
+  });
+  room.saveInFlight = promise;
+  await promise;
 }
 
 function wireRoomYDocs(room: RoomRuntime): void {
@@ -1408,6 +1500,71 @@ function wireRoomYDocs(room: RoomRuntime): void {
   );
 }
 
+export function resolveInitialRoomYDocs(
+  snapshot: { docState: Uint8Array; slidesState: Uint8Array } | null,
+  dbFiles: DbMeetingFileRecord[],
+  presenter: PresenterState,
+  title: string,
+  docYdoc: Y.Doc,
+  slidesYdoc: Y.Doc
+): { seededDoc: boolean; seededSlides: boolean } {
+  const findFallbackFile = (workspace: WorkspaceTab): DbMeetingFileRecord | undefined => {
+    const activeId = workspace === 'doc' ? presenter.activeDocFileId : presenter.activeSlidesFileId;
+    if (activeId) {
+      const exact = dbFiles.find((f) => f.id === activeId && f.stateBytes.byteLength > 0);
+      if (exact) return exact;
+    }
+    const candidates = dbFiles
+      .filter((f) => f.workspace === workspace && f.stateBytes.byteLength > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return candidates[0];
+  };
+
+  let loadedDoc = false;
+  let loadedSlides = false;
+
+  if (snapshot && snapshot.docState.byteLength > 0) {
+    Y.applyUpdate(docYdoc, snapshot.docState, 'db-load');
+    loadedDoc = true;
+  } else {
+    const docFile = findFallbackFile('doc');
+    if (docFile) {
+      Y.applyUpdate(docYdoc, docFile.stateBytes, 'db-load');
+      loadedDoc = true;
+    }
+  }
+
+  if (snapshot && snapshot.slidesState.byteLength > 0) {
+    Y.applyUpdate(slidesYdoc, snapshot.slidesState, 'db-load');
+    loadedSlides = true;
+  } else {
+    const slidesFile = findFallbackFile('slides');
+    if (slidesFile) {
+      Y.applyUpdate(slidesYdoc, slidesFile.stateBytes, 'db-load');
+      loadedSlides = true;
+    }
+  }
+
+  if (!loadedDoc || !loadedSlides) {
+    const tmpDoc = new Y.Doc();
+    const tmpSlides = new Y.Doc();
+    try {
+      seedBlankWorkspace(tmpDoc, tmpSlides, title);
+      if (!loadedDoc) {
+        Y.applyUpdate(docYdoc, Y.encodeStateAsUpdate(tmpDoc), 'db-load');
+      }
+      if (!loadedSlides) {
+        Y.applyUpdate(slidesYdoc, Y.encodeStateAsUpdate(tmpSlides), 'db-load');
+      }
+    } finally {
+      tmpDoc.destroy();
+      tmpSlides.destroy();
+    }
+  }
+
+  return { seededDoc: !loadedDoc, seededSlides: !loadedSlides };
+}
+
 export async function getOrLoadRoomById(
   sb: SbClient | null,
   roomId: string,
@@ -1435,10 +1592,27 @@ export async function getOrLoadRoomById(
 
   const docYdoc = new Y.Doc();
   const slidesYdoc = new Y.Doc();
-  if (snapshot && (snapshot.docState.byteLength > 0 || snapshot.slidesState.byteLength > 0)) {
-    if (snapshot.docState.byteLength > 0) Y.applyUpdate(docYdoc, snapshot.docState, 'db-load');
-    if (snapshot.slidesState.byteLength > 0)
-      Y.applyUpdate(slidesYdoc, snapshot.slidesState, 'db-load');
+  const hasSnapshot = Boolean(
+    snapshot && (snapshot.docState.byteLength > 0 || snapshot.slidesState.byteLength > 0)
+  );
+  const hasFiles = dbFiles.some((f) => f.stateBytes.byteLength > 0);
+  if (hasSnapshot || hasFiles) {
+    const { seededDoc, seededSlides } = resolveInitialRoomYDocs(
+      snapshot,
+      dbFiles,
+      row.presenter_json,
+      row.title,
+      docYdoc,
+      slidesYdoc
+    );
+    if (seededDoc || seededSlides || !hasSnapshot) {
+      await saveYjsSnapshot(
+        supabaseAdmin ?? client,
+        row.id,
+        Y.encodeStateAsUpdate(docYdoc),
+        Y.encodeStateAsUpdate(slidesYdoc)
+      );
+    }
   } else {
     // Rooms created via Edge Function start with empty Yjs blobs.
     // Serialize and persist initial seed so every instance shares the exact same Yjs clientID/clocks.
@@ -1512,6 +1686,11 @@ export async function getOrLoadRoomById(
     docAwareness: new awarenessProtocol.Awareness(docYdoc),
     slidesAwareness: new awarenessProtocol.Awareness(slidesYdoc),
     saveTimer: null,
+    saveInFlight: null,
+    saveDirty: false,
+    saveRetryCount: 0,
+    dirtyFileIds: new Set(),
+    pendingWrites: new Set(),
     emptySince: null,
     emptyCloseTimer: null,
     durationCloseTimer: null,
@@ -1523,7 +1702,7 @@ export async function getOrLoadRoomById(
   const createdDefaults = ensureDefaultMeetingFiles(runtime);
   if (createdDefaults.length > 0 && sb) {
     for (const rec of createdDefaults) {
-      void upsertMeetingFile(sb, rec);
+      void trackRoomWrite(runtime, upsertMeetingFile(sb, rec));
     }
   }
   activeRooms.set(runtime.id, runtime);
@@ -1580,6 +1759,10 @@ export function buildRoomSnapshot(
         .reverse()
     : [];
 
+  const visiblePolicies: RoomPolicies = isController
+    ? { ...room.policies }
+    : { ...room.policies, bannedUserIds: undefined };
+
   return {
     id: room.id,
     code: room.code,
@@ -1591,7 +1774,7 @@ export function buildRoomSnapshot(
     status: room.status,
     createdAt: room.createdAt,
     endedAt: room.endedAt,
-    policies: { ...room.policies },
+    policies: visiblePolicies,
     presenter: { ...room.presenter },
     participants: Array.from(room.participants.values()).map((p) => {
       const online = isParticipantOnline(room, p.id);
@@ -1803,6 +1986,14 @@ export async function joinMeetingRoom(input: {
     return { status: 'ERROR', code: 410, error: 'Meeting has ended.' };
   }
 
+  if (room.policies.bannedUserIds?.includes(input.authUser.userId)) {
+    return {
+      status: 'ERROR',
+      code: 403,
+      error: 'You were removed from this meeting by the host.',
+    };
+  }
+
   const existing = Array.from(room.participants.values()).find(
     (p) => p.authUserId === input.authUser.userId
   );
@@ -1826,6 +2017,13 @@ export async function joinMeetingRoom(input: {
       status: 'ERROR',
       code: 423,
       error: 'Meeting is locked by the host.',
+    };
+  }
+  if (room.participants.size >= MAX_ROOM_PARTICIPANTS) {
+    return {
+      status: 'ERROR',
+      code: 409,
+      error: `Meeting is full (maximum ${MAX_ROOM_PARTICIPANTS} participants).`,
     };
   }
   if (row.has_passcode) {
@@ -1971,6 +2169,14 @@ export async function updatePreJoinDetails(input: {
   }
   if (room.status === 'ENDED') {
     return { status: 'ERROR', code: 410, error: 'Meeting has ended.' };
+  }
+
+  if (room.policies.bannedUserIds?.includes(input.authUserId)) {
+    return {
+      status: 'ERROR',
+      code: 403,
+      error: 'You were removed from this meeting by the host.',
+    };
   }
 
   let actor = room.participants.get(payload.userId);
@@ -2163,6 +2369,30 @@ export async function handleActiveSocketConnection(
   payload: SessionTokenPayload,
   authToken = ''
 ): Promise<void> {
+  // Buffer frames sent immediately after WS open so reconnect SyncStep1/queued actions
+  // are never dropped while async auth/room DB loading is still running.
+  const MAX_EARLY_FRAMES = 64;
+  const earlyFrames: Array<{ data: Buffer | ArrayBuffer | Buffer[]; isBinary: boolean }> = [];
+  let closedDuringSetup = false;
+  const earlyMessageListener = (
+    rawData: Buffer | ArrayBuffer | Buffer[],
+    isBinary: boolean
+  ) => {
+    if (earlyFrames.length < MAX_EARLY_FRAMES) {
+      earlyFrames.push({ data: rawData, isBinary });
+    }
+  };
+  const earlyCloseListener = () => {
+    closedDuringSetup = true;
+  };
+  ws.on('message', earlyMessageListener);
+  ws.once('close', earlyCloseListener);
+
+  const cleanupEarlyListeners = () => {
+    ws.off('message', earlyMessageListener);
+    ws.off('close', earlyCloseListener);
+  };
+
   let verifiedAuthToken = '';
   if (authToken) {
     const verified = await verifySupabaseJwt(authToken);
@@ -2172,12 +2402,18 @@ export async function handleActiveSocketConnection(
   }
   const sb = verifiedAuthToken ? createUserSupabaseClient(verifiedAuthToken) : null;
   const room = await getOrLoadRoomById(sb, payload.roomId, verifiedAuthToken);
+  if (closedDuringSetup || ws.readyState !== 1) {
+    cleanupEarlyListeners();
+    return;
+  }
   if (!room) {
+    cleanupEarlyListeners();
     sendJson(ws, { type: 'KICKED', reason: 'Meeting room no longer exists.' });
     ws.close();
     return;
   }
   if (room.status === 'ENDED') {
+    cleanupEarlyListeners();
     sendJson(ws, { type: 'MEETING_ENDED', endedAt: room.endedAt ?? Date.now() });
     ws.close(4010, 'Meeting ended');
     return;
@@ -2191,7 +2427,12 @@ export async function handleActiveSocketConnection(
     // Refresh in case other participants joined via Edge Function before this socket connected.
     await syncRoomParticipantsFromDb(room, sb);
   }
+  if (closedDuringSetup || ws.readyState !== 1) {
+    cleanupEarlyListeners();
+    return;
+  }
   if (!participant) {
+    cleanupEarlyListeners();
     sendJson(ws, { type: 'KICKED', reason: 'Session revoked.' });
     ws.close();
     return;
@@ -2234,7 +2475,10 @@ export async function handleActiveSocketConnection(
   }
   broadcastRoomSnapshot(room);
 
-  ws.on('message', (rawData, isBinary) => {
+  const handleIncomingMessage = (
+    rawData: Buffer | ArrayBuffer | Buffer[],
+    isBinary: boolean
+  ) => {
     const p = room.participants.get(participant.id);
     if (!p || room.status === 'ENDED') return;
 
@@ -2368,7 +2612,14 @@ export async function handleActiveSocketConnection(
       return;
     }
     void handleJsonClientMessage(room, p, ws, msg);
-  });
+  };
+
+  cleanupEarlyListeners();
+  ws.on('message', handleIncomingMessage);
+  for (const frame of earlyFrames) {
+    handleIncomingMessage(frame.data, frame.isBinary);
+  }
+  earlyFrames.length = 0;
 
   ws.on('close', () => {
     const activeConn = room.connections.get(participant.id);
@@ -2509,7 +2760,7 @@ async function handleJsonClientMessage(
     const signal = msg.signal as Record<string, unknown> | undefined;
     if (!signal || typeof signal !== 'object') return;
     const sigType = String(signal.type ?? '');
-    if (!['offer', 'answer', 'ice'].includes(sigType)) return;
+    if (!['offer', 'answer', 'ice', 'request-offer'].includes(sigType)) return;
     const serializedLen = JSON.stringify(signal).length;
     if (serializedLen > 64 * 1024) return;
     const targetConn = room.connections.get(targetUserId);
@@ -2535,7 +2786,12 @@ async function handleJsonClientMessage(
     if (typeof msg.activeSlideIndex === 'number' && msg.activeSlideIndex >= 0) {
       room.presenter.activeSlideIndex = msg.activeSlideIndex;
     }
-    if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+      );
+    }
     broadcastRoomSnapshot(room);
     return;
   }
@@ -2565,7 +2821,12 @@ async function handleJsonClientMessage(
           });
         }
       }
-      if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      if (sb) {
+        void trackRoomWrite(
+          room,
+          updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+        );
+      }
       void syncActiveFileState(room, stopWorkspace, sb ?? undefined);
 
       const stopPayload = {
@@ -2656,8 +2917,13 @@ async function handleJsonClientMessage(
     room.presenter.shareSettings = nextSettings;
     room.presenter.syncVersion += 1;
 
-    if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
-    void syncActiveFileState(room, workspace, sb ?? undefined);
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+      );
+    }
+    void trackRoomWrite(room, syncActiveFileState(room, workspace, sb ?? undefined));
 
     const payload = {
       type: 'FORCE_FOLLOW_SYNC',
@@ -2707,8 +2973,13 @@ async function handleJsonClientMessage(
       room.presenter.shareSettings = nextSettings;
     }
     room.presenter.syncVersion += 1;
-    if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
-    void syncActiveFileState(room, workspace, sb ?? undefined);
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+      );
+    }
+    void trackRoomWrite(room, syncActiveFileState(room, workspace, sb ?? undefined));
     recordAudit(
       room,
       actor.name,
@@ -3069,7 +3340,12 @@ async function handleJsonClientMessage(
           room.presenter.shareSettings = nextWsSettings;
         }
         room.presenter.syncVersion += 1;
-        if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+        if (sb) {
+          void trackRoomWrite(
+            room,
+            updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+          );
+        }
       }
     };
 
@@ -3094,7 +3370,20 @@ async function handleJsonClientMessage(
             Y.applyUpdate(offDoc, record.updateBytes);
             storedFile.stateBytes = Y.encodeStateAsUpdate(offDoc);
             storedFile.updatedAt = Date.now();
-            if (sb) void upsertMeetingFile(sb, storedFile);
+            if (sb) {
+              if (!room.dirtyFileIds) room.dirtyFileIds = new Set();
+              room.dirtyFileIds.add(storedFile.id);
+              void trackRoomWrite(
+                room,
+                upsertMeetingFile(sb, storedFile).then((ok) => {
+                  if (ok) {
+                    room.dirtyFileIds?.delete(storedFile.id);
+                  } else {
+                    scheduleRoomSave(room, 3_000);
+                  }
+                })
+              );
+            }
           } finally {
             offDoc.destroy();
           }
@@ -3113,7 +3402,12 @@ async function handleJsonClientMessage(
           room.commitHistory.splice(0, room.commitHistory.length - MAX_COMMIT_HISTORY);
         }
         updateAuthorAskPreference();
-        if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+        if (sb) {
+          void trackRoomWrite(
+            room,
+            updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+          );
+        }
 
         recordAudit(
           room,
@@ -3208,7 +3502,12 @@ async function handleJsonClientMessage(
     try {
       revertYDocToSnapshot(targetDoc, workspace, entry.prevStateBytes);
       bumpCommitVersion(room, workspace);
-      if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      if (sb) {
+        void trackRoomWrite(
+          room,
+          updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+        );
+      }
       recordAudit(
         room,
         actor.name,
@@ -3271,7 +3570,7 @@ async function handleJsonClientMessage(
       createdAt: Date.now(),
     };
     room.chat.push(chatMsg);
-    if (sb) void insertChatMessage(sb, chatMsg, actor.authUserId);
+    if (sb) void trackRoomWrite(room, insertChatMessage(sb, chatMsg, actor.authUserId));
     if (isDecision) {
       recordAudit(room, actor.name, 'DECISION_RECORDED', content.slice(0, 80), actor.authUserId);
     }
@@ -3300,7 +3599,9 @@ async function handleJsonClientMessage(
     const target = room.chat.find((m) => m.id === messageId);
     if (!target) return;
     target.isDecision = isDecision;
-    if (sb) void toggleMessageDecision(sb, messageId, room.id, isDecision);
+    if (sb) {
+      void trackRoomWrite(room, toggleMessageDecision(sb, messageId, room.id, isDecision));
+    }
     for (const conn of room.connections.values()) {
       sendJson(conn.ws, { type: 'CHAT_UPDATED', messageId, isDecision });
     }
@@ -3453,7 +3754,12 @@ async function handleHostAction(
         : {}),
     };
     room.policies = updated;
-    if (sb) void updateRoomGovernance(sb, room.id, { policies: updated });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { policies: updated })
+      );
+    }
 
     if (patch.allowSelfUnmute === false) {
       for (const p of room.participants.values()) {
@@ -3461,6 +3767,28 @@ async function handleHostAction(
           p.isMuted = true;
           p.isSpeaking = false;
           p.audioLevel = 0;
+        }
+      }
+    }
+
+    if (typeof patch.isLocked === 'boolean') {
+      const lockNotice = {
+        type: 'HOST_NOTICE',
+        level: patch.isLocked ? 'warning' : 'info',
+        message: patch.isLocked
+          ? 'Meeting locked by host — new participants cannot join.'
+          : 'Meeting unlocked by host.',
+      };
+      for (const conn of room.connections.values()) {
+        sendJson(conn.ws, lockNotice);
+      }
+      if (patch.isLocked) {
+        for (const waitConn of room.waitingSockets.values()) {
+          sendJson(waitConn.ws, {
+            type: 'HOST_NOTICE',
+            level: 'warning',
+            message: 'Meeting is locked. Waiting for the host to admit you.',
+          });
         }
       }
     }
@@ -3489,7 +3817,12 @@ async function handleHostAction(
       scheduledEndAt,
     };
     scheduleDurationEndTimer(room);
-    if (sb) void updateRoomGovernance(sb, room.id, { policies: room.policies });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { policies: room.policies })
+      );
+    }
 
     const label = durationHours ? `${durationHours} hr limit` : 'Until ended';
     recordAudit(room, actor.name, 'DURATION_UPDATED', label, actor.authUserId, sb ?? undefined);
@@ -3525,7 +3858,12 @@ async function handleHostAction(
       ...room.policies,
       toolsPermissionOverrides: nextOverrides,
     };
-    if (sb) void updateRoomGovernance(sb, room.id, { policies: room.policies });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { policies: room.policies })
+      );
+    }
     recordAudit(
       room,
       actor.name,
@@ -3556,7 +3894,12 @@ async function handleHostAction(
     if (typeof msg.agenda === 'string') {
       room.agenda = msg.agenda.trim().slice(0, 500);
     }
-    if (sb) void updateRoomGovernance(sb, room.id, { title: room.title, agenda: room.agenda });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { title: room.title, agenda: room.agenda })
+      );
+    }
     recordAudit(room, actor.name, 'MEETING_UPDATED', room.title, actor.authUserId);
     broadcastRoomSnapshot(room);
     return;
@@ -3570,16 +3913,26 @@ async function handleHostAction(
         p.isSpeaking = false;
         p.audioLevel = 0;
         p.forceMuted = !room.policies.allowSelfUnmute;
-        if (sb) void upsertParticipant(sb, p);
+        if (sb) void trackRoomWrite(room, upsertParticipant(sb, p));
         mutedCount += 1;
         const conn = room.connections.get(p.id);
+        const forceMutePayload = {
+          type: 'FORCE_MUTED',
+          targetUserId: p.id,
+          reason: `${actor.name} muted all participants.`,
+        };
         if (conn) {
+          sendJson(conn.ws, forceMutePayload);
           sendJson(conn.ws, {
             type: 'HOST_NOTICE',
             level: 'info',
             message: `${actor.name} muted all participants.`,
           });
         }
+        void publishRoomEvent(room.id, {
+          eventType: 'BROADCAST_JSON',
+          payload: forceMutePayload,
+        });
       }
     }
     recordAudit(room, actor.name, 'MUTE_ALL', `${mutedCount} participants`, actor.authUserId);
@@ -3597,7 +3950,7 @@ async function handleHostAction(
       target.isSpeaking = false;
       target.audioLevel = 0;
     }
-    if (sb) void upsertParticipant(sb, target);
+    if (sb) void trackRoomWrite(room, upsertParticipant(sb, target));
     recordAudit(
       room,
       actor.name,
@@ -3606,6 +3959,18 @@ async function handleHostAction(
       actor.authUserId
     );
     const conn = room.connections.get(target.id);
+    if (forceMuted) {
+      const forceMutePayload = {
+        type: 'FORCE_MUTED',
+        targetUserId: target.id,
+        reason: 'Muted by host.',
+      };
+      if (conn) sendJson(conn.ws, forceMutePayload);
+      void publishRoomEvent(room.id, {
+        eventType: 'BROADCAST_JSON',
+        payload: forceMutePayload,
+      });
+    }
     if (conn) {
       sendJson(conn.ws, {
         type: 'HOST_NOTICE',
@@ -3631,7 +3996,7 @@ async function handleHostAction(
       target.handRaised = false;
       target.handRaisedAt = null;
     }
-    if (sb) void upsertParticipant(sb, target);
+    if (sb) void trackRoomWrite(room, upsertParticipant(sb, target));
     recordAudit(
       room,
       actor.name,
@@ -3640,6 +4005,18 @@ async function handleHostAction(
       actor.authUserId
     );
     const conn = room.connections.get(target.id);
+    if (!canSpeak) {
+      const forceMutePayload = {
+        type: 'FORCE_MUTED',
+        targetUserId: target.id,
+        reason: 'Speaking permission revoked by host.',
+      };
+      if (conn) sendJson(conn.ws, forceMutePayload);
+      void publishRoomEvent(room.id, {
+        eventType: 'BROADCAST_JSON',
+        payload: forceMutePayload,
+      });
+    }
     if (conn) {
       sendJson(conn.ws, {
         type: 'HOST_NOTICE',
@@ -3700,7 +4077,12 @@ async function handleHostAction(
     }
     if (newRole === 'PRESENTER') {
       room.presenter.presenterId = target.id;
-      if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      if (sb) {
+        void trackRoomWrite(
+          room,
+          updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+        );
+      }
     }
     if (sb) void upsertParticipant(sb, target);
     recordAudit(room, actor.name, 'ROLE_CHANGED', `${target.name} -> ${newRole}`, actor.authUserId);
@@ -3736,7 +4118,12 @@ async function handleHostAction(
       target.canSpeak = true;
       if (sb) void upsertParticipant(sb, target);
     }
-    if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+      );
+    }
     recordAudit(room, actor.name, 'PRESENTER_TRANSFERRED', target.name, actor.authUserId);
     broadcastRoomSnapshot(room);
     return;
@@ -3783,15 +4170,35 @@ async function handleHostAction(
     }
     room.remoteOnline.delete(target.id);
     room.participants.delete(target.id);
+    if (target.authUserId) {
+      const existingBanned = room.policies.bannedUserIds ?? [];
+      if (!existingBanned.includes(target.authUserId)) {
+        room.policies = {
+          ...room.policies,
+          bannedUserIds: [...existingBanned, target.authUserId],
+        };
+        if (sb) {
+          void trackRoomWrite(
+            room,
+            updateRoomGovernance(sb, room.id, { policies: room.policies })
+          );
+        }
+      }
+    }
     void publishRoomEvent(room.id, {
       eventType: 'PARTICIPANT_REMOVED',
       userId: target.id,
       reason: `Removed from meeting by ${actor.name}.`,
     });
-    if (sb) void deleteParticipant(sb, target.id);
+    if (sb) void trackRoomWrite(room, deleteParticipant(sb, target.id));
     if (room.presenter.presenterId === target.id) {
       room.presenter.presenterId = room.hostId;
-      if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      if (sb) {
+        void trackRoomWrite(
+          room,
+          updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+        );
+      }
     }
     recordAudit(room, actor.name, 'PARTICIPANT_REMOVED', target.name, actor.authUserId);
     broadcastRoomSnapshot(room);
@@ -3801,10 +4208,37 @@ async function handleHostAction(
     return;
   }
 
+  if (action === 'UNBAN_USER') {
+    const targetAuthUserId = String(msg.authUserId ?? '').trim();
+    if (!targetAuthUserId) return;
+    const nextBanned = (room.policies.bannedUserIds ?? []).filter((id) => id !== targetAuthUserId);
+    room.policies = { ...room.policies, bannedUserIds: nextBanned };
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { policies: room.policies })
+      );
+    }
+    recordAudit(room, actor.name, 'REMOVED_USER_ALLOWED_BACK', targetAuthUserId, actor.authUserId);
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
   if (action === 'ADMIT_WAITING') {
     const waitId = String(msg.waitId ?? '');
     const waitUser = room.waitingRoom.get(waitId);
     if (!waitUser) return;
+    const alreadyJoined = Array.from(room.participants.values()).some(
+      (p) => p.authUserId === waitUser.authUserId
+    );
+    if (!alreadyJoined && room.participants.size >= MAX_ROOM_PARTICIPANTS) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: `Meeting is full (maximum ${MAX_ROOM_PARTICIPANTS} participants).`,
+      });
+      return;
+    }
     const role: Role = msg.role === 'VIEWER' ? 'VIEWER' : 'EDITOR';
     room.waitingRoom.delete(waitId);
     const participant = await addParticipantToRoom(
@@ -3887,7 +4321,12 @@ async function handleHostAction(
 
   if (action === 'FORCE_SYNC_ALL') {
     room.presenter.syncVersion += 1;
-    if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+    if (sb) {
+      void trackRoomWrite(
+        room,
+        updateRoomGovernance(sb, room.id, { presenter: room.presenter })
+      );
+    }
     for (const conn of room.connections.values()) {
       sendJson(conn.ws, {
         type: 'FORCE_FOLLOW_SYNC',

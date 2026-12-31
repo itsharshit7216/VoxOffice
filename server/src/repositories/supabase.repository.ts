@@ -226,7 +226,7 @@ export async function updateRoomGovernance(
     title?: string;
     agenda?: string;
   }
-): Promise<void> {
+): Promise<boolean> {
   const patch: Database['public']['Tables']['rooms']['Update'] = {};
   if (fields.hostId !== undefined) patch.host_participant_id = fields.hostId;
   if (fields.hostAuthUserId !== undefined) patch.host_user_id = fields.hostAuthUserId;
@@ -241,7 +241,11 @@ export async function updateRoomGovernance(
   if (fields.agenda !== undefined) patch.agenda = fields.agenda;
 
   const { error } = await sb.from('rooms').update(patch).eq('id', roomId);
-  if (error) console.error('[Supabase] updateRoomGovernance failed:', error.message);
+  if (error) {
+    console.error('[Supabase] updateRoomGovernance failed:', error.message);
+    return false;
+  }
+  return true;
 }
 
 export async function upsertParticipant(
@@ -315,7 +319,7 @@ export async function saveYjsSnapshot(
   roomId: string,
   docState: Uint8Array,
   slidesState: Uint8Array
-): Promise<void> {
+): Promise<boolean> {
   const { error } = await sb.from('room_documents').upsert(
     {
       room_id: roomId,
@@ -325,7 +329,11 @@ export async function saveYjsSnapshot(
     },
     { onConflict: 'room_id' }
   );
-  if (error) console.error('[Supabase] saveYjsSnapshot failed:', error.message);
+  if (error) {
+    console.error('[Supabase] saveYjsSnapshot failed:', error.message);
+    return false;
+  }
+  return true;
 }
 
 export async function loadYjsSnapshot(
@@ -387,7 +395,7 @@ export async function loadMeetingFiles(
 export async function upsertMeetingFile(
   sb: SbClient,
   file: DbMeetingFileRecord
-): Promise<void> {
+): Promise<boolean> {
   const { error } = await sb.from('meeting_files').upsert(
     {
       id: file.id,
@@ -407,7 +415,11 @@ export async function upsertMeetingFile(
     },
     { onConflict: 'id' }
   );
-  if (error) console.error('[Supabase] upsertMeetingFile failed:', error.message);
+  if (error) {
+    console.error('[Supabase] upsertMeetingFile failed:', error.message);
+    return false;
+  }
+  return true;
 }
 
 export async function deleteMeetingFileById(
@@ -427,7 +439,7 @@ export async function insertChatMessage(
   sb: SbClient,
   msg: ChatMessage,
   senderUserId: string
-): Promise<void> {
+): Promise<boolean> {
   const { error } = await sb.from('chat_messages').insert({
     id: msg.id,
     room_id: msg.roomId,
@@ -439,7 +451,11 @@ export async function insertChatMessage(
     is_decision: msg.isDecision,
     created_at: new Date(msg.createdAt).toISOString(),
   });
-  if (error) console.error('[Supabase] insertChatMessage failed:', error.message);
+  if (error) {
+    console.error('[Supabase] insertChatMessage failed:', error.message);
+    return false;
+  }
+  return true;
 }
 
 export async function toggleMessageDecision(
@@ -447,13 +463,17 @@ export async function toggleMessageDecision(
   messageId: string,
   roomId: string,
   isDecision: boolean
-): Promise<void> {
+): Promise<boolean> {
   const { error } = await sb
     .from('chat_messages')
     .update({ is_decision: isDecision })
     .eq('id', messageId)
     .eq('room_id', roomId);
-  if (error) console.error('[Supabase] toggleMessageDecision failed:', error.message);
+  if (error) {
+    console.error('[Supabase] toggleMessageDecision failed:', error.message);
+    return false;
+  }
+  return true;
 }
 
 export async function loadChatMessages(sb: SbClient, roomId: string): Promise<ChatMessage[]> {

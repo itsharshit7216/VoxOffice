@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   FolderOpen,
+  Lock,
   MessageSquare,
   Mic,
   MicOff,
@@ -22,6 +23,8 @@ import {
   CameraManager,
   describeCameraError,
   listCameraDevices,
+  VIDEO_QUALITY_PROFILES,
+  type VideoQualityTier,
 } from '@/services/cameraManager';
 import { base64ToBytes, RoomRealtimeClient } from '@/services/roomClient';
 import { ScreenShareManager } from '@/services/screenShare';
@@ -135,6 +138,10 @@ export function MeetingRoom({
   const [selectedCameraId, setSelectedCameraId] = useState('');
   const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
   const [remoteCameras, setRemoteCameras] = useState<Record<string, MediaStream>>({});
+  const [audioOnlyMode, setAudioOnlyMode] = useState<boolean>(
+    () => getAudioPreferences().audioOnlyMode
+  );
+  const [videoQuality, setVideoQuality] = useState<VideoQualityTier>('high');
   const [pttActive, setPttActive] = useState(false);
 
   const [viewLayout, setViewLayout] = useState<StageViewLayout>('auto');
@@ -330,7 +337,19 @@ export function MeetingRoom({
           return next;
         });
       },
+      onQualityChange: (tier, reason) => {
+        setVideoQuality(tier);
+        if (reason) {
+          pushNotice(
+            'warning',
+            `${reason} — lowered video quality to ${VIDEO_QUALITY_PROFILES[tier].label}.`
+          );
+        } else if (tier === 'high') {
+          pushNotice('info', `Network recovered — video quality restored to ${VIDEO_QUALITY_PROFILES[tier].label}.`);
+        }
+      },
     });
+    setVideoQuality(camera.getQualityTier());
 
     clientRef.current = client;
     voiceRef.current = voice;
@@ -508,6 +527,12 @@ export function MeetingRoom({
         }
       },
       onKicked: (reason) => setKickedReason(reason),
+      onForceMuted: ({ targetUserId, reason }) => {
+        if (!targetUserId || targetUserId === initialParticipantId) {
+          voice.setMuted(true);
+          if (reason) pushNotice('warning', reason);
+        }
+      },
       onMeetingEnded: (endedAt) => {
         setRoom((prev) => ({ ...prev, status: 'ENDED', endedAt }));
       },
@@ -520,6 +545,9 @@ export function MeetingRoom({
     if (prefs.defaultCameraDeviceId) {
       setSelectedCameraId(prefs.defaultCameraDeviceId);
     }
+    if (prefs.audioOnlyMode) {
+      camera.setAudioOnly(true);
+    }
     void voice.initMicrophone(prefs.defaultMicDeviceId || undefined).then(async () => {
       const [devs, cams] = await Promise.all([
         voice.listInputDevices(),
@@ -530,7 +558,7 @@ export function MeetingRoom({
       if (!prefs.joinMuted) {
         voice.setMuted(false);
       }
-      if (!prefs.joinCameraOff) {
+      if (!prefs.joinCameraOff && !prefs.audioOnlyMode) {
         const peerIds = roomRef.current.participants
           .filter((p) => p.online && p.id !== initialParticipantId)
           .map((p) => p.id);
@@ -548,10 +576,18 @@ export function MeetingRoom({
     const handlePageHide = () => {
       clientRef.current?.sendLeaveMeeting();
     };
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (clientRef.current?.hasUnsyncedWork()) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       screen.destroy();
       camera.destroy();
       voice.destroy();
@@ -742,7 +778,29 @@ export function MeetingRoom({
     voiceRef.current.setMuted(!voiceRef.current.isMuted());
   }, []);
 
+  const setAudioOnlyEnabled = useCallback(
+    (enabled: boolean) => {
+      setAudioOnlyMode(enabled);
+      saveAudioPreferences({ audioOnlyMode: enabled });
+      const activeVideoPeerIds = roomRef.current.participants
+        .filter((p) => p.online && p.id !== selfId && p.isVideoOn)
+        .map((p) => p.id);
+      cameraRef.current?.setAudioOnly(enabled, activeVideoPeerIds);
+      if (enabled) {
+        setRemoteCameras({});
+        pushNotice('info', 'Audio-only mode enabled — video paused to save bandwidth.');
+      } else {
+        pushNotice('info', 'Audio-only mode disabled — video re-enabled.');
+      }
+    },
+    [selfId, pushNotice]
+  );
+
   const toggleCam = useCallback(() => {
+    if (audioOnlyMode) {
+      pushNotice('info', 'Audio-only mode is on. Disable it to turn on your camera.');
+      return;
+    }
     const cam = cameraRef.current;
     if (!cam) return;
     if (cam.isActive()) {
@@ -760,7 +818,7 @@ export function MeetingRoom({
       .catch((err) => {
         pushNotice('warning', describeCameraError(err).message);
       });
-  }, [selfId, selectedCameraId, pushNotice]);
+  }, [audioOnlyMode, selfId, selectedCameraId, pushNotice]);
 
   const toggleHand = useCallback(() => {
     clientRef.current?.sendRaiseHand(!self.handRaised);
@@ -972,10 +1030,11 @@ export function MeetingRoom({
   );
 
   const cameraStreams = useMemo<Record<string, MediaStream>>(() => {
+    if (audioOnlyMode) return {};
     const map: Record<string, MediaStream> = { ...remoteCameras };
     if (localCameraStream) map[selfId] = localCameraStream;
     return map;
-  }, [remoteCameras, localCameraStream, selfId]);
+  }, [audioOnlyMode, remoteCameras, localCameraStream, selfId]);
 
   const activeCameraTiles = useMemo(
     () =>
@@ -1015,6 +1074,29 @@ export function MeetingRoom({
       {/* Main Meeting Stage + On-Demand Right Drawer */}
       <div className="relative z-10 flex-1 flex min-h-0">
         <section className="relative flex-1 flex flex-col min-w-0 min-h-0">
+          {(audioOnlyMode || room.policies.isLocked || (localCameraStream && videoQuality !== 'high')) && (
+            <div className="no-print absolute top-3 left-3 z-30 flex flex-wrap items-center gap-2">
+              {room.policies.isLocked && (
+                <span className="rounded-full border border-rose-400/50 bg-rose-500/18 backdrop-blur-md px-2.5 py-1 text-[11px] font-medium text-rose-950 shadow-sm inline-flex items-center gap-1">
+                  <Lock className="h-3 w-3" />
+                  Meeting locked
+                </span>
+              )}
+              {audioOnlyMode ? (
+                <button
+                  type="button"
+                  onClick={() => setAudioOnlyEnabled(false)}
+                  className="rounded-full border border-amber-400/60 bg-amber-500/20 hover:bg-amber-500/30 backdrop-blur-md px-3 py-1 text-[11px] font-medium text-amber-950 shadow-sm transition"
+                >
+                  Audio-only mode · Turn video back on
+                </button>
+              ) : localCameraStream && videoQuality !== 'high' ? (
+                <span className="rounded-full glass-subpanel px-2.5 py-1 text-[11px] font-medium text-slate-800 shadow-sm">
+                  Low bandwidth · Video {VIDEO_QUALITY_PROFILES[videoQuality].shortLabel}
+                </span>
+              ) : null}
+            </div>
+          )}
           {stageMode === 'users' && (
             <UsersStageGrid
               participants={activeParticipants}
@@ -1453,6 +1535,8 @@ export function MeetingRoom({
           formattedTime={formattedTime}
           micMuted={micMuted}
           camOn={Boolean(localCameraStream)}
+          audioOnly={audioOnlyMode}
+          videoQuality={videoQuality}
           canSpeak={canSpeak}
           canUseTools={canUseTools}
           pttActive={pttActive}
@@ -1476,6 +1560,7 @@ export function MeetingRoom({
           isController={isController}
           onToggleMic={toggleMic}
           onToggleCam={toggleCam}
+          onToggleAudioOnly={() => setAudioOnlyEnabled(!audioOnlyMode)}
           onToggleHand={toggleHand}
           onSendReaction={(emoji) => clientRef.current?.sendReaction(emoji)}
           onSelectStageTool={switchStageTool}
@@ -1513,6 +1598,9 @@ export function MeetingRoom({
         connStatus={connStatus}
         micMode={micMode}
         camOn={Boolean(localCameraStream)}
+        audioOnly={audioOnlyMode}
+        videoQuality={videoQuality}
+        onToggleAudioOnly={setAudioOnlyEnabled}
         formattedTime={formattedTime}
         audioDevices={audioDevices}
         selectedDeviceId={selectedDeviceId}

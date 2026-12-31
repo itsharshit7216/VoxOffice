@@ -6,6 +6,7 @@ import {
   FileText,
   FolderOpen,
   Hand,
+  Headphones,
   HelpCircle,
   Languages,
   LayoutGrid,
@@ -32,6 +33,8 @@ import {
   Volume2,
   Wrench,
 } from 'lucide-react';
+
+import type { VideoQualityTier } from '@/services/cameraManager';
 
 export type MoreMenuAction =
   | 'adjust-view'
@@ -71,6 +74,8 @@ interface MeetingBottomBarProps {
   formattedTime: string;
   micMuted: boolean;
   camOn: boolean;
+  audioOnly: boolean;
+  videoQuality: VideoQualityTier;
   canSpeak: boolean;
   canUseTools: boolean;
   pttActive: boolean;
@@ -94,6 +99,7 @@ interface MeetingBottomBarProps {
   isController: boolean;
   onToggleMic: () => void;
   onToggleCam: () => void;
+  onToggleAudioOnly: () => void;
   onToggleHand: () => void;
   onSendReaction: (emoji: string) => void;
   onSelectStageTool: (mode: 'users' | 'doc' | 'slides') => void;
@@ -113,6 +119,8 @@ export function MeetingBottomBar({
   formattedTime,
   micMuted,
   camOn,
+  audioOnly,
+  videoQuality,
   canSpeak,
   canUseTools,
   pttActive,
@@ -136,6 +144,7 @@ export function MeetingBottomBar({
   isController,
   onToggleMic,
   onToggleCam,
+  onToggleAudioOnly,
   onToggleHand,
   onSendReaction,
   onSelectStageTool,
@@ -232,20 +241,47 @@ export function MeetingBottomBar({
             </span>
           </button>
 
-          {/* Camera On / Off */}
+          {/* Camera On / Off (or Audio-only indicator) */}
           <button
             type="button"
-            onClick={onToggleCam}
-            title={camOn ? 'Turn off camera (V)' : 'Turn on camera (V)'}
-            aria-label={camOn ? 'Turn off camera' : 'Turn on camera'}
+            onClick={audioOnly ? onToggleAudioOnly : onToggleCam}
+            title={
+              audioOnly
+                ? 'Audio-only mode is on — click to re-enable video'
+                : camOn
+                  ? `Turn off camera (V) · ${videoQuality === 'low' ? '180p' : videoQuality === 'medium' ? '240p' : '360p'}`
+                  : 'Turn on camera (V)'
+            }
+            aria-label={
+              audioOnly
+                ? 'Exit audio-only mode'
+                : camOn
+                  ? 'Turn off camera'
+                  : 'Turn on camera'
+            }
             className={`h-10 px-3.5 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition ${
-              camOn
-                ? 'bg-emerald-600/90 hover:bg-emerald-600 border-emerald-400/60 text-white shadow-sm'
-                : 'glass-btn-secondary text-slate-900 hover:bg-white/30'
+              audioOnly
+                ? 'border-amber-400/60 bg-amber-500/20 hover:bg-amber-500/30 text-amber-950 backdrop-blur-md'
+                : camOn
+                  ? 'bg-emerald-600/90 hover:bg-emerald-600 border-emerald-400/60 text-white shadow-sm'
+                  : 'glass-btn-secondary text-slate-900 hover:bg-white/30'
             }`}
           >
-            {camOn ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
-            <span className="hidden sm:inline">{camOn ? 'Stop video' : 'Start video'}</span>
+            {audioOnly ? (
+              <Headphones className="h-4 w-4" />
+            ) : camOn ? (
+              <Video className="h-4 w-4" />
+            ) : (
+              <VideoOff className="h-4 w-4" />
+            )}
+            <span className="hidden sm:inline">
+              {audioOnly ? 'Audio only' : camOn ? 'Stop video' : 'Start video'}
+            </span>
+            {!audioOnly && camOn && videoQuality !== 'high' && (
+              <span className="hidden md:inline rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-semibold">
+                {videoQuality === 'low' ? '180p' : '240p'}
+              </span>
+            )}
           </button>
 
           {/* Hand Raise */}
@@ -656,6 +692,35 @@ export function MeetingBottomBar({
                 >
                   <PictureInPicture2 className="h-4 w-4 text-slate-700 shrink-0" />
                   <span>{isPipOpen ? 'Close picture-in-picture' : 'Open picture-in-picture'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onToggleAudioOnly();
+                    setOpenPopover(null);
+                  }}
+                  className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-900 hover:bg-white/45 flex items-center justify-between gap-3 transition"
+                >
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Headphones className="h-4 w-4 text-slate-700 shrink-0" />
+                    <span className="min-w-0">
+                      <span className="block">Audio-only mode</span>
+                      <span className="block text-[10px] font-normal text-slate-600">
+                        Turns off all video to save bandwidth
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold shrink-0 ${
+                      audioOnly
+                        ? 'bg-amber-500/25 text-amber-950 border border-amber-400/60'
+                        : 'glass-subpanel text-slate-600'
+                    }`}
+                  >
+                    {audioOnly ? 'On' : 'Off'}
+                  </span>
                 </button>
 
                 <button

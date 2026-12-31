@@ -7,11 +7,13 @@ import {
   ImageRun,
   Packer,
   Paragraph,
+  PageBreak,
   ShadingType,
   Table,
   TableCell,
   TableRow,
   TextRun,
+  VerticalAlign,
   WidthType,
 } from 'docx';
 import { XMLParser } from 'fast-xml-parser';
@@ -54,6 +56,70 @@ function parseDataUrlImage(dataUrl: string): { buffer: Buffer; type: 'png' | 'jp
   const rawType = m[1].toLowerCase();
   const type = rawType === 'jpeg' ? 'jpg' : (rawType as 'png' | 'jpg' | 'gif');
   return { buffer: Buffer.from(m[2], 'base64'), type };
+}
+
+function readRasterDimensions(
+  buf: Buffer,
+  type: 'png' | 'jpg' | 'gif'
+): { width: number; height: number } | null {
+  if (type === 'png' && buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  if (type === 'gif' && buf.length >= 10 && buf[0] === 0x47 && buf[1] === 0x49) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  if (type === 'jpg' && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) {
+        i += 1;
+        continue;
+      }
+      const marker = buf[i + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+        const height = buf.readUInt16BE(i + 5);
+        const width = buf.readUInt16BE(i + 7);
+        if (width > 0 && height > 0) return { width, height };
+        break;
+      }
+      const segLen = buf.readUInt16BE(i + 2);
+      if (segLen < 2) break;
+      i += 2 + segLen;
+    }
+  }
+  return null;
+}
+
+function fitImageToBox(
+  naturalW: number,
+  naturalH: number,
+  maxW = 520,
+  maxH = 420
+): { width: number; height: number } {
+  if (naturalW <= 0 || naturalH <= 0) return { width: 460, height: 280 };
+  const scale = Math.min(maxW / naturalW, maxH / naturalH, Math.max(1, 240 / Math.max(naturalW, naturalH)));
+  return {
+    width: Math.max(24, Math.round(naturalW * scale)),
+    height: Math.max(24, Math.round(naturalH * scale)),
+  };
+}
+
+function readRawXmlElementText(node: Y.XmlElement): string {
+  let out = '';
+  for (const child of node.toArray()) {
+    if (child instanceof Y.XmlText) {
+      out += child.toString();
+    } else if (child instanceof Y.XmlElement) {
+      if (child.nodeName === 'hardBreak') out += '\n';
+      else out += readRawXmlElementText(child);
+    }
+  }
+  return out;
 }
 
 function normalizeHex6(raw: unknown): string | undefined {
@@ -105,6 +171,8 @@ function xmlTextToRuns(xmlText: Y.XmlText): TextRun[] {
         italics: Boolean(attrs.italic),
         underline: attrs.underline ? {} : undefined,
         strike: Boolean(attrs.strike),
+        subScript: Boolean(attrs.subscript),
+        superScript: Boolean(attrs.superscript),
         highlight: attrs.highlight ? 'yellow' : undefined,
         color: styleColor ? styleColor.slice(1).toUpperCase() : undefined,
         size: fontSizeHalfPts,
@@ -147,6 +215,8 @@ function nodeToDocxChildren(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Array<P
     const src = String(attrs.src ?? '');
     const img = parseDataUrlImage(src);
     if (img) {
+      const dims = readRasterDimensions(img.buffer, img.type);
+      const transformation = dims ? fitImageToBox(dims.width, dims.height) : { width: 460, height: 280 };
       return [
         new Paragraph({
           spacing: { before: 120, after: 120 },
@@ -154,13 +224,17 @@ function nodeToDocxChildren(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Array<P
             new ImageRun({
               data: img.buffer,
               type: img.type,
-              transformation: { width: 460, height: 280 },
+              transformation,
             }),
           ],
         }),
       ];
     }
     return [];
+  }
+
+  if (name === 'pageBreak') {
+    return [new Paragraph({ children: [new PageBreak()] })];
   }
 
   if (name === 'heading') {
@@ -233,17 +307,24 @@ function nodeToDocxChildren(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Array<P
   }
 
   if (name === 'codeBlock') {
+    const rawCode = readRawXmlElementText(node);
+    const lines = rawCode.split('\n');
+    const codeRuns: TextRun[] = [];
+    lines.forEach((line, idx) => {
+      if (idx > 0) codeRuns.push(new TextRun({ break: 1 }));
+      codeRuns.push(
+        new TextRun({
+          text: line,
+          font: 'Consolas',
+          size: 20,
+        })
+      );
+    });
     return [
       new Paragraph({
         shading: { type: ShadingType.CLEAR, fill: 'F4F4F5', color: 'auto' },
         spacing: { before: 120, after: 120 },
-        children: [
-          new TextRun({
-            text: node.toString().replace(/<[^>]+>/g, ''),
-            font: 'Consolas',
-            size: 20,
-          }),
-        ],
+        children: codeRuns,
       }),
     ];
   }
@@ -258,10 +339,13 @@ function nodeToDocxChildren(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Array<P
   }
 
   if (name === 'table') {
+    const isBorderless = Boolean(attrs.borderless);
     const tableRows: TableRow[] = [];
+    let columnWidthsTwips: number[] | undefined;
     for (const tr of node.toArray()) {
       if (!(tr instanceof Y.XmlElement) || tr.nodeName !== 'tableRow') continue;
       const cells: TableCell[] = [];
+      const rowWidths: number[] = [];
       for (const cell of tr.toArray()) {
         if (!(cell instanceof Y.XmlElement)) continue;
         const cellAttrs = cell.getAttributes();
@@ -282,10 +366,35 @@ function nodeToDocxChildren(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Array<P
         const explicitBg = normalizeHex6(cellAttrs.bgColor);
         const colSpan = Number(cellAttrs.colspan ?? 1);
         const rowSpan = Number(cellAttrs.rowspan ?? 1);
+        const rawVAlign = String(cellAttrs.verticalAlign ?? '').toLowerCase();
+        const verticalAlign =
+          rawVAlign === 'middle' || rawVAlign === 'center'
+            ? VerticalAlign.CENTER
+            : rawVAlign === 'bottom'
+              ? VerticalAlign.BOTTOM
+              : rawVAlign === 'top'
+                ? VerticalAlign.TOP
+                : undefined;
+        if (Array.isArray(cellAttrs.colwidth)) {
+          for (const px of cellAttrs.colwidth) {
+            if (typeof px === 'number' && px > 0) rowWidths.push(Math.round(px * 15));
+          }
+        }
+        const noBorder = { style: BorderStyle.NONE, size: 0, color: 'auto' };
         cells.push(
           new TableCell({
             columnSpan: Number.isFinite(colSpan) && colSpan > 1 ? Math.round(colSpan) : undefined,
             rowSpan: Number.isFinite(rowSpan) && rowSpan > 1 ? Math.round(rowSpan) : undefined,
+            verticalAlign,
+            borders:
+              isBorderless || cellAttrs.borderColor === 'transparent'
+                ? {
+                    top: noBorder,
+                    bottom: noBorder,
+                    left: noBorder,
+                    right: noBorder,
+                  }
+                : undefined,
             shading: explicitBg
               ? { type: ShadingType.CLEAR, fill: explicitBg.slice(1).toUpperCase(), color: 'auto' }
               : isHeader
@@ -295,12 +404,27 @@ function nodeToDocxChildren(node: Y.XmlElement | Y.XmlText | Y.XmlHook): Array<P
           })
         );
       }
+      if (!columnWidthsTwips && rowWidths.length === cells.length && rowWidths.length > 0) {
+        columnWidthsTwips = rowWidths;
+      }
       if (cells.length) tableRows.push(new TableRow({ children: cells }));
     }
     if (tableRows.length) {
+      const noneBorder = { style: BorderStyle.NONE, size: 0, color: 'auto' };
       return [
         new Table({
           width: { size: 100, type: WidthType.PERCENTAGE },
+          columnWidths: columnWidthsTwips,
+          borders: isBorderless
+            ? {
+                top: noneBorder,
+                bottom: noneBorder,
+                left: noneBorder,
+                right: noneBorder,
+                insideHorizontal: noneBorder,
+                insideVertical: noneBorder,
+              }
+            : undefined,
           rows: tableRows,
         }),
         new Paragraph({ text: '' }),
@@ -448,6 +572,8 @@ interface InlineMarks {
   italic?: boolean;
   underline?: boolean;
   strike?: boolean;
+  subscript?: boolean;
+  superscript?: boolean;
   code?: boolean;
   highlight?: boolean;
   textStyle?: TextStyleAttrs;
@@ -458,6 +584,8 @@ const ALL_INLINE_MARK_KEYS = [
   'italic',
   'underline',
   'strike',
+  'subscript',
+  'superscript',
   'code',
   'highlight',
   'textStyle',
@@ -481,6 +609,7 @@ interface DocxParaMeta {
 
 interface DocxCellMeta {
   colspan: number;
+  isVMergeCont?: boolean;
   widthTwips?: number;
   widthPct?: number;
   bgColor?: string;
@@ -787,6 +916,9 @@ async function extractDocxFormattingMeta(
 
       for (const tc of oxFindChildren(tr, 'w:tc')) {
         const tcPr = oxFindChild(tc, 'w:tcPr');
+        const vMergeEl = tcPr ? oxFindChild(tcPr, 'w:vMerge') : undefined;
+        const vMergeVal = String(oxAttrs(vMergeEl ?? {})['@_w:val'] ?? '').toLowerCase();
+        const isVMergeCont = Boolean(vMergeEl && vMergeVal !== 'restart');
         const gridSpanEl = tcPr ? oxFindChild(tcPr, 'w:gridSpan') : undefined;
         const colspan = Math.max(1, Number(oxAttrs(gridSpanEl ?? {})['@_w:val']) || 1);
         const tcWEl = tcPr ? oxFindChild(tcPr, 'w:tcW') : undefined;
@@ -830,6 +962,7 @@ async function extractDocxFormattingMeta(
 
         cells.push({
           colspan,
+          isVMergeCont: isVMergeCont || undefined,
           widthTwips,
           widthPct,
           bgColor,
@@ -1112,6 +1245,8 @@ function buildInlineYChildren(
     else if (item.tag === 'em' || item.tag === 'i') nextMarks.italic = true;
     else if (item.tag === 'u') nextMarks.underline = true;
     else if (item.tag === 's' || item.tag === 'del' || item.tag === 'strike') nextMarks.strike = true;
+    else if (item.tag === 'sub') nextMarks.subscript = true;
+    else if (item.tag === 'sup') nextMarks.superscript = true;
     else if (item.tag === 'code') nextMarks.code = true;
     else if (item.tag === 'mark') nextMarks.highlight = true;
 
@@ -1188,11 +1323,25 @@ function htmlChildrenToBlocks(
         }
       : { idx: 0 });
 
+  const explicitAlignSet = new WeakSet<Y.XmlElement>();
+  const makeParagraphFromInlineNodesTracked = (
+    inlineNodes: Array<ParsedHtmlNode | string>,
+    paraMeta: DocxParaMeta | null = null
+  ) => {
+    const res = makeParagraphFromInlineNodes(inlineNodes, paraMeta);
+    if (paraMeta?.align && paraMeta.align !== 'left') {
+      for (const b of res.blocks) {
+        if (b.nodeName === 'paragraph') explicitAlignSet.add(b);
+      }
+    }
+    return res;
+  };
+
   const flushInlineBuffer = () => {
     if (inlineBuffer.length === 0) return;
     const norm = normalizeMatchText(extractPlainText(inlineBuffer));
     const pMeta = matchParaMeta(activeParaList, activeParaCursor, norm);
-    const { hasVisibleContent, blocks: inlineBlocks } = makeParagraphFromInlineNodes(
+    const { hasVisibleContent, blocks: inlineBlocks } = makeParagraphFromInlineNodesTracked(
       inlineBuffer,
       pMeta
     );
@@ -1236,6 +1385,7 @@ function htmlChildrenToBlocks(
         el.setAttribute('level', level as unknown as string);
         if (pMeta?.align && pMeta.align !== 'left') {
           el.setAttribute('textAlign', pMeta.align);
+          explicitAlignSet.add(el);
         }
         if (inlineChildren.length > 0) el.insert(0, inlineChildren);
         blocks.push(el);
@@ -1246,7 +1396,7 @@ function htmlChildrenToBlocks(
     if (tag === 'p') {
       const norm = normalizeMatchText(extractPlainText(item.children));
       const pMeta = matchParaMeta(activeParaList, activeParaCursor, norm);
-      const { blocks: pBlocks, hasVisibleContent } = makeParagraphFromInlineNodes(
+      const { blocks: pBlocks, hasVisibleContent } = makeParagraphFromInlineNodesTracked(
         item.children,
         pMeta
       );
@@ -1393,12 +1543,19 @@ function htmlChildrenToBlocks(
         const rowMeta = tableMeta && tableMeta.rows.length === rowNodes.length
           ? tableMeta.rows[rowIndex]
           : null;
+        // Skip w:vMerge continuation cells because mammoth omits them from HTML <tr>
+        const alignedRowCellsMeta = rowMeta
+          ? rowMeta.cells.filter((c) => !c.isVMergeCont)
+          : [];
         const yCells: Y.XmlElement[] = [];
         let colIdx = 0;
 
         for (let ci = 0; ci < htmlCells.length; ci += 1) {
           const cell = htmlCells[ci];
-          const cellMeta = rowMeta?.cells[ci] ?? null;
+          const cellMeta =
+            alignedRowCellsMeta.length === htmlCells.length
+              ? alignedRowCellsMeta[ci]
+              : (rowMeta?.cells[ci] ?? null);
           const colspan = Math.max(1, Number(cell.attrs.colspan) || cellMeta?.colspan || 1);
           const rowspan = Math.max(1, Number(cell.attrs.rowspan) || 1);
           const isHeader = headerRowFlags[rowIndex];
@@ -1413,7 +1570,7 @@ function htmlChildrenToBlocks(
             for (const cb of cellBlocks) {
               if (
                 (cb.nodeName === 'paragraph' || cb.nodeName === 'heading') &&
-                !cb.getAttribute('textAlign')
+                !explicitAlignSet.has(cb)
               ) {
                 cb.setAttribute('textAlign', cellMeta.align);
               }
@@ -1697,11 +1854,12 @@ export async function exportPptxBuffer(title: string, ydoc: Y.Doc): Promise<Buff
       }
 
       if (el.type === 'line') {
+        const isVertical = el.h > el.w && el.h >= 8;
         slide.addShape(pptx.ShapeType.line, {
           x,
           y,
-          w,
-          h: 0,
+          w: isVertical ? 0 : w,
+          h: isVertical ? h : 0,
           rotate: el.rotation,
           line: {
             color: cleanHex(el.borderColor || el.color, '3F3F46'),
@@ -2167,10 +2325,67 @@ function mapOoxmlAnchor(raw: unknown): 'top' | 'middle' | 'bottom' | undefined {
   return undefined;
 }
 
+function extractBgFill(
+  bgNode: Record<string, unknown> | undefined,
+  theme?: PptxTheme
+): { color?: string; explicitNoFill: boolean } {
+  if (!bgNode) return { explicitNoFill: false };
+  const bgPr = bgNode['p:bgPr'] as Record<string, unknown> | undefined;
+  const fromPr = extractFillColor(bgPr, theme);
+  if (fromPr.color || fromPr.explicitNoFill) return fromPr;
+  const bgRef = bgNode['p:bgRef'] as Record<string, unknown> | undefined;
+  if (bgRef) {
+    const refColor = extractColorFromFill(bgRef, theme);
+    if (refColor) return { color: refColor, explicitNoFill: false };
+  }
+  return { explicitNoFill: false };
+}
+
+function readOrderedPptxText(node: OrderedXmlNode, insideTextLeaf = false): string {
+  let out = '';
+  if (
+    insideTextLeaf &&
+    '#text' in node &&
+    (typeof node['#text'] === 'string' || typeof node['#text'] === 'number')
+  ) {
+    out += String(node['#text']);
+  }
+  const nodeIsTextLeaf = oxTag(node) === 'a:t';
+  for (const child of oxChildren(node)) {
+    const tag = oxTag(child);
+    if (!tag) {
+      if (
+        (insideTextLeaf || nodeIsTextLeaf) &&
+        '#text' in child &&
+        (typeof child['#text'] === 'string' || typeof child['#text'] === 'number')
+      ) {
+        out += String(child['#text']);
+      }
+      continue;
+    }
+    if (tag === 'a:br') {
+      out += '\n';
+    } else if (tag === 'a:t') {
+      out += readOrderedPptxText(child, true);
+    } else if (tag === 'a:r' || tag === 'a:fld') {
+      const tNode = oxFindChild(child, 'a:t');
+      if (tNode) out += readOrderedPptxText(tNode, true);
+    }
+  }
+  return out;
+}
+
+function getOrderedParagraphTexts(orderedTxBody: OrderedXmlNode | undefined): string[] {
+  if (!orderedTxBody) return [];
+  return oxFindChildren(orderedTxBody, 'a:p').map((pNode) => readOrderedPptxText(pNode));
+}
+
 function extractTextFromParagraphNode(
   pNode: Record<string, unknown>,
   theme: PptxTheme,
-  fitScale: number
+  fitScale: number,
+  autoNumState?: { count: number },
+  orderedFullText?: string
 ): {
   text: string;
   fontSizePt?: number;
@@ -2192,9 +2407,26 @@ function extractTextFromParagraphNode(
   let bulletPrefix = '';
   if (pPr && !('a:buNone' in pPr)) {
     const buChar = pPr['a:buChar'] as Record<string, unknown> | undefined;
+    const buAutoNum = pPr['a:buAutoNum'] as Record<string, unknown> | undefined;
     if (buChar?.['@_char']) {
       bulletPrefix = `${String(buChar['@_char'])} `;
+      if (autoNumState) autoNumState.count = 0;
+    } else if (buAutoNum) {
+      if (autoNumState) {
+        if (autoNumState.count === 0 && buAutoNum['@_startAt']) {
+          autoNumState.count = Math.max(1, Number(buAutoNum['@_startAt']) || 1);
+        } else {
+          autoNumState.count += 1;
+        }
+        bulletPrefix = `${autoNumState.count}. `;
+      } else {
+        bulletPrefix = '1. ';
+      }
+    } else if (autoNumState) {
+      autoNumState.count = 0;
     }
+  } else if (autoNumState) {
+    autoNumState.count = 0;
   }
 
   let lineHeight: number | undefined;
@@ -2214,6 +2446,7 @@ function extractTextFromParagraphNode(
     defRPr?.['@_i'] === '1' || defRPr?.['@_i'] === 1 || defRPr?.['@_i'] === true;
 
   const runs = asArray(pNode['a:r'] as Record<string, unknown> | Record<string, unknown>[]);
+  const fields = asArray(pNode['a:fld'] as Record<string, unknown> | Record<string, unknown>[]);
   let full = '';
   let fontSizePt: number | undefined;
   let color: string | undefined;
@@ -2223,7 +2456,7 @@ function extractTextFromParagraphNode(
   let allItalic = true;
   let allUnderline = true;
 
-  for (const r of runs) {
+  for (const r of [...runs, ...fields]) {
     const t = r['a:t'];
     let chunk = '';
     if (typeof t === 'string' || typeof t === 'number') {
@@ -2285,9 +2518,10 @@ function extractTextFromParagraphNode(
     );
   }
 
-  // Handle explicit line breaks (<a:br>) when there are no trailing runs
-  const hasBr = 'a:br' in pNode;
-  const textOut = `${hasText ? bulletPrefix : ''}${full}${hasBr && !full.endsWith('\n') ? '' : ''}`;
+  // Prefer exact XML-ordered text (preserves interleaved <a:r>, <a:br/> newlines, and <a:fld>)
+  const resolvedFull = orderedFullText !== undefined ? orderedFullText : full;
+  if (resolvedFull.trim()) hasText = true;
+  const textOut = `${hasText ? bulletPrefix : ''}${resolvedFull}`;
   const fontSize = fontSizePt
     ? Math.max(9, Math.min(96, Math.round(fontSizePt * fitScale * EMU_PER_PT)))
     : undefined;
@@ -2337,6 +2571,13 @@ export async function importPptxToYDoc(
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     processEntities: false,
+  });
+  const orderedParser = new XMLParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@_',
+    preserveOrder: true,
+    processEntities: false,
+    trimValues: false,
   });
 
   const theme = await parsePptxTheme(zip, parser, budget);
@@ -2429,10 +2670,10 @@ export async function importPptxToYDoc(
           >;
           const lRoot = lXml['p:sldLayout'] as Record<string, unknown> | undefined;
           const lCsld = lRoot?.['p:cSld'] as Record<string, unknown> | undefined;
-          const lBgPr = (lCsld?.['p:bg'] as Record<string, unknown> | undefined)?.['p:bgPr'] as
-            | Record<string, unknown>
-            | undefined;
-          const lBgFill = extractFillColor(lBgPr, slideTheme);
+          const lBgFill = extractBgFill(
+            lCsld?.['p:bg'] as Record<string, unknown> | undefined,
+            slideTheme
+          );
           if (lBgFill.color) inheritedBg = lBgFill.color;
           collectPlaceholdersFromTree(
             lCsld?.['p:spTree'] as Record<string, unknown> | undefined,
@@ -2466,10 +2707,10 @@ export async function importPptxToYDoc(
                   }
                   const mCsld = mRoot?.['p:cSld'] as Record<string, unknown> | undefined;
                   if (!inheritedBg) {
-                    const mBgPr = (mCsld?.['p:bg'] as Record<string, unknown> | undefined)?.[
-                      'p:bgPr'
-                    ] as Record<string, unknown> | undefined;
-                    const mBgFill = extractFillColor(mBgPr, slideTheme);
+                    const mBgFill = extractBgFill(
+                      mCsld?.['p:bg'] as Record<string, unknown> | undefined,
+                      slideTheme
+                    );
                     if (mBgFill.color) inheritedBg = mBgFill.color;
                   }
                   collectPlaceholdersFromTree(
@@ -2488,14 +2729,18 @@ export async function importPptxToYDoc(
       }
     }
 
-    const parsed = parser.parse(await safeReadZipText(slideFile, budget)) as Record<string, unknown>;
+    const slideXmlText = await safeReadZipText(slideFile, budget);
+    const parsed = parser.parse(slideXmlText) as Record<string, unknown>;
+    const orderedSlideNodes = orderedParser.parse(slideXmlText) as OrderedXmlNode[];
+    const orderedSld = orderedSlideNodes.find((n) => oxTag(n) === 'p:sld');
+    const orderedCsld = orderedSld ? oxFindChild(orderedSld, 'p:cSld') : undefined;
+    const orderedSpTree = orderedCsld ? oxFindChild(orderedCsld, 'p:spTree') : undefined;
     const pSld = parsed['p:sld'] as Record<string, unknown> | undefined;
     const cSld = pSld?.['p:cSld'] as Record<string, unknown> | undefined;
 
     let bg = inheritedBg ?? '#ffffff';
     const bgNode = cSld?.['p:bg'] as Record<string, unknown> | undefined;
-    const bgPr = bgNode?.['p:bgPr'] as Record<string, unknown> | undefined;
-    const bgFill = extractFillColor(bgPr, slideTheme);
+    const bgFill = extractBgFill(bgNode, slideTheme);
     if (bgFill.color) bg = bgFill.color;
     const bgIsDark = isDarkHex(bg);
     const defaultTextColor = bgIsDark ? '#f4f4f5' : '#09090b';
@@ -2505,392 +2750,395 @@ export async function importPptxToYDoc(
     let detectedTitle = `Slide ${i + 1}`;
     let zCounter = 1;
 
-    const processTree = async (tree: Record<string, unknown> | undefined, t: SlideTransform) => {
+    const processSp = (
+      sp: Record<string, unknown>,
+      ordSp: OrderedXmlNode | undefined,
+      t: SlideTransform,
+      avgScale: number
+    ) => {
+      const nvSpPr = sp['p:nvSpPr'] as Record<string, unknown> | undefined;
+      const nvPr = nvSpPr?.['p:nvPr'] as Record<string, unknown> | undefined;
+      const ph = nvPr?.['p:ph'] as Record<string, unknown> | undefined;
+      const phType = String(ph?.['@_type'] ?? '');
+      const phIdx = ph?.['@_idx'] !== undefined ? String(ph['@_idx']) : '';
+      const phLayout =
+        placeholders.get(phType && phIdx ? `${phType}:${phIdx}` : phType) ??
+        placeholders.get(phType);
+
+      const spPr = sp['p:spPr'] as Record<string, unknown> | undefined;
+      const xfrm = spPr?.['a:xfrm'] as Record<string, unknown> | undefined;
+      const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
+      const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
+
+      const emuX = off?.['@_x'] !== undefined ? Number(off['@_x']) : (phLayout?.x ?? 0);
+      const emuY = off?.['@_y'] !== undefined ? Number(off['@_y']) : (phLayout?.y ?? 0);
+      const emuCx = ext?.['@_cx'] !== undefined ? Number(ext['@_cx']) : (phLayout?.cx ?? 4000000);
+      const emuCy = ext?.['@_cy'] !== undefined ? Number(ext['@_cy']) : (phLayout?.cy ?? 900000);
+      const rot = xfrm?.['@_rot'] ? Math.round(Number(xfrm['@_rot']) / 60000) : undefined;
+
+      const prstGeom = spPr?.['a:prstGeom'] as Record<string, unknown> | undefined;
+      const prst = String(prstGeom?.['@_prst'] ?? '');
+      const isLineShape = prst === 'line' || prst.startsWith('straightConnector');
+
+      const pStyle = sp['p:style'] as Record<string, unknown> | undefined;
+      const directFill = extractFillColor(spPr, slideTheme);
+      let shapeFill = directFill.color;
+      if (!shapeFill && !directFill.explicitNoFill) {
+        const fillRef = pStyle?.['a:fillRef'] as Record<string, unknown> | undefined;
+        if (fillRef && Number(fillRef['@_idx'] ?? 0) > 0) {
+          shapeFill = extractColorFromFill(fillRef, slideTheme);
+        }
+      }
+
+      const ln = spPr?.['a:ln'] as Record<string, unknown> | undefined;
+      const lnFill = extractFillColor(ln, slideTheme);
+      let borderColor = lnFill.color;
+      let borderWidth: number | undefined;
+      if (ln && !lnFill.explicitNoFill && ln['@_w']) {
+        borderWidth = Math.max(1, Math.min(8, Math.round(Number(ln['@_w']) * avgScale)));
+      }
+      if (!borderColor && !lnFill.explicitNoFill && !ph) {
+        const lnRef = pStyle?.['a:lnRef'] as Record<string, unknown> | undefined;
+        if (lnRef && Number(lnRef['@_idx'] ?? 0) > 0) {
+          const c = extractColorFromFill(lnRef, slideTheme);
+          if (c) {
+            borderColor = c;
+            borderWidth = borderWidth ?? 1;
+          }
+        }
+      }
+      if (borderColor && !borderWidth) borderWidth = 1;
+
+      const txBody = sp['p:txBody'] as Record<string, unknown> | undefined;
+      const ordTxBody = ordSp ? oxFindChild(ordSp, 'p:txBody') : undefined;
+      const orderedParaTexts = getOrderedParagraphTexts(ordTxBody);
+      const bodyPr = txBody?.['a:bodyPr'] as Record<string, unknown> | undefined;
+      const normAutofit = bodyPr?.['a:normAutofit'] as Record<string, unknown> | undefined;
+      const autoFitScale = normAutofit?.['@_fontScale']
+        ? Math.max(0.4, Math.min(1, Number(normAutofit['@_fontScale']) / 100000))
+        : 1;
+      const vAlign =
+        mapOoxmlAnchor(bodyPr?.['@_anchor']) ??
+        phLayout?.vAlign ??
+        (shapeFill ? 'middle' : 'top');
+      const padT = Math.max(
+        0,
+        Math.min(32, Math.round((Number(bodyPr?.['@_tIns'] ?? 45720) || 0) * avgScale))
+      );
+      const padR = Math.max(
+        0,
+        Math.min(32, Math.round((Number(bodyPr?.['@_rIns'] ?? 91440) || 0) * avgScale))
+      );
+      const padB = Math.max(
+        0,
+        Math.min(32, Math.round((Number(bodyPr?.['@_bIns'] ?? 45720) || 0) * avgScale))
+      );
+      const padL = Math.max(
+        0,
+        Math.min(32, Math.round((Number(bodyPr?.['@_lIns'] ?? 91440) || 0) * avgScale))
+      );
+
+      const paras = asArray(txBody?.['a:p'] as Record<string, unknown> | Record<string, unknown>[]);
+      const lines: string[] = [];
+      let firstFontSize: number | undefined;
+      let hasAnyText = false;
+      let allParasBold = true;
+      let allParasItalic = true;
+      let allParasUnderline = true;
+      let textColor: string | undefined;
+      let fontFamily: string | undefined;
+      let textAlign: 'left' | 'center' | 'right' | undefined;
+      let lineHeight: number | undefined;
+      const autoNumState = { count: 0 };
+
+      for (let pi = 0; pi < paras.length; pi += 1) {
+        const p = paras[pi];
+        const info = extractTextFromParagraphNode(
+          p,
+          slideTheme,
+          avgScale * autoFitScale,
+          autoNumState,
+          orderedParaTexts.length === paras.length ? orderedParaTexts[pi] : undefined
+        );
+        if (info.hasText) {
+          lines.push(info.text);
+          hasAnyText = true;
+          if (!info.allBold) allParasBold = false;
+          if (!info.allItalic) allParasItalic = false;
+          if (!info.allUnderline) allParasUnderline = false;
+        } else if (lines.length > 0 && pi !== paras.length - 1) {
+          lines.push('');
+        }
+        if (info.fontSize && !firstFontSize) firstFontSize = info.fontSize;
+        if (info.color && !textColor) textColor = info.color;
+        if (info.fontFamily && !fontFamily) fontFamily = info.fontFamily;
+        if (info.align && !textAlign) textAlign = info.align;
+        if (info.lineHeight && !lineHeight) lineHeight = info.lineHeight;
+      }
+
+      if (!textColor) {
+        const fontRef = pStyle?.['a:fontRef'] as Record<string, unknown> | undefined;
+        const refColor = extractColorFromFill(fontRef, slideTheme);
+        if (refColor) textColor = refColor;
+      }
+
+      const combinedText = lines.join('\n').trim();
+      if (!combinedText && !shapeFill && !borderColor && !isLineShape) return;
+
+      const isTitle = phType === 'title' || phType === 'ctrTitle';
+      if (isTitle && combinedText) {
+        detectedTitle = combinedText.split('\n')[0].slice(0, 48);
+      }
+
+      const elType: SlideElement['type'] =
+        prst === 'ellipse'
+          ? 'circle'
+          : isLineShape
+            ? 'line'
+            : prst === 'roundRect'
+              ? 'callout'
+              : shapeFill || borderColor
+                ? 'rect'
+                : isTitle
+                  ? 'heading'
+                  : 'text';
+
+      const rect = projectRect(t, emuX, emuY, emuCx, emuCy, 4, isLineShape ? 2 : 4);
+
+      const defaultFontPt = phLayout?.fontSizePt ?? (isTitle ? 36 : 16);
+      const computedFontSize =
+        firstFontSize ?? Math.max(9, Math.min(96, Math.round(defaultFontPt * avgScale * EMU_PER_PT)));
+      const resolvedBold =
+        hasAnyText && allParasBold
+          ? true
+          : isTitle && phLayout?.bold !== false && !hasAnyText
+            ? true
+            : false;
+      const resolvedTextColor =
+        textColor ??
+        phLayout?.color ??
+        (shapeFill ? (isDarkHex(shapeFill) ? '#f4f4f5' : '#09090b') : defaultTextColor);
+
+      elements.push({
+        id: `el-${crypto.randomUUID().slice(0, 8)}`,
+        type: elType,
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        text: combinedText,
+        fontSize: computedFontSize,
+        fontWeight: resolvedBold ? 'bold' : 'normal',
+        fontStyle: hasAnyText && allParasItalic ? 'italic' : 'normal',
+        textDecoration: hasAnyText && allParasUnderline ? 'underline' : 'none',
+        fontFamily: fontFamily ?? slideTheme.minorFont,
+        textAlign: textAlign ?? phLayout?.align ?? 'left',
+        verticalAlign: vAlign,
+        lineHeight,
+        padding: [padT, padR, padB, padL],
+        color: resolvedTextColor,
+        bgColor: shapeFill,
+        borderColor,
+        borderWidth,
+        borderRadius: elType === 'callout' ? 10 : elType === 'circle' ? undefined : 0,
+        rotation: rot && rot !== 0 ? rot : undefined,
+        zIndex: zCounter++,
+      });
+    };
+
+    const processCxn = (cxn: Record<string, unknown>, t: SlideTransform, avgScale: number) => {
+      const spPr = cxn['p:spPr'] as Record<string, unknown> | undefined;
+      const xfrm = spPr?.['a:xfrm'] as Record<string, unknown> | undefined;
+      const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
+      const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
+      const ln = spPr?.['a:ln'] as Record<string, unknown> | undefined;
+      const lnFill = extractFillColor(ln, slideTheme);
+      if (lnFill.explicitNoFill) return;
+      const borderWidth = ln?.['@_w']
+        ? Math.max(1, Math.min(8, Math.round(Number(ln['@_w']) * avgScale)))
+        : 2;
+      const rect = projectRect(
+        t,
+        Number(off?.['@_x'] ?? 0) || 0,
+        Number(off?.['@_y'] ?? 0) || 0,
+        Number(ext?.['@_cx'] ?? 0) || 1000000,
+        Math.max(Number(ext?.['@_cy'] ?? 0) || 0, 20000),
+        4,
+        2
+      );
+      elements.push({
+        id: `el-${crypto.randomUUID().slice(0, 8)}`,
+        type: 'line',
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: Math.max(2, rect.h),
+        borderColor: lnFill.color ?? defaultTextColor,
+        borderWidth,
+        color: lnFill.color ?? defaultTextColor,
+        zIndex: zCounter++,
+      });
+    };
+
+    const processPic = async (pic: Record<string, unknown>, t: SlideTransform) => {
+      const spPr = pic['p:spPr'] as Record<string, unknown> | undefined;
+      const xfrm = spPr?.['a:xfrm'] as Record<string, unknown> | undefined;
+      const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
+      const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
+
+      const blipFill = pic['p:blipFill'] as Record<string, unknown> | undefined;
+      const blip = blipFill?.['a:blip'] as Record<string, unknown> | undefined;
+      const rId = String(blip?.['@_r:embed'] ?? '');
+      const rel = slideRels.get(rId);
+      if (!rel?.target) return;
+
+      const mediaPath = resolveRelPath('ppt/slides', rel.target);
+      const mediaFile = zip.file(mediaPath);
+      if (!mediaFile) return;
+
+      const mime = mimeFromExt(mediaPath);
+      if (!mime) return;
+      const b64 = await safeReadZipBase64(mediaFile, budget);
+      if (!b64 || b64.length > 2 * 1024 * 1024) return;
+
+      const rect = projectRect(
+        t,
+        Number(off?.['@_x'] ?? 0) || 0,
+        Number(off?.['@_y'] ?? 0) || 0,
+        Number(ext?.['@_cx'] ?? 0) || 4000000,
+        Number(ext?.['@_cy'] ?? 0) || 3000000,
+        24,
+        24
+      );
+      const rot = xfrm?.['@_rot'] ? Math.round(Number(xfrm['@_rot']) / 60000) : undefined;
+
+      elements.push({
+        id: `el-${crypto.randomUUID().slice(0, 8)}`,
+        type: 'image',
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        rotation: rot && rot !== 0 ? rot : undefined,
+        src: `data:${mime};base64,${b64}`,
+        zIndex: zCounter++,
+      });
+    };
+
+    const processGraphicFrame = (gf: Record<string, unknown>, t: SlideTransform, avgScale: number) => {
+      const xfrm = gf['p:xfrm'] as Record<string, unknown> | undefined;
+      const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
+      const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
+      const graphic = gf['a:graphic'] as Record<string, unknown> | undefined;
+      const gData = graphic?.['a:graphicData'] as Record<string, unknown> | undefined;
+      const tbl = gData?.['a:tbl'] as Record<string, unknown> | undefined;
+      if (!tbl) return;
+
+      const tblGrid = tbl['a:tblGrid'] as Record<string, unknown> | undefined;
+      const gridCols = asArray(
+        tblGrid?.['a:gridCol'] as Record<string, unknown> | Record<string, unknown>[]
+      )
+        .map((gc) => Number(gc['@_w']))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const gridSum = gridCols.reduce((a, b) => a + b, 0);
+      const tableColWidths =
+        gridCols.length > 0 && gridSum > 0
+          ? gridCols.map((w) => Number(((w / gridSum) * 100).toFixed(2)))
+          : undefined;
+
+      const tblPr = tbl['a:tblPr'] as Record<string, unknown> | undefined;
+      const firstRowFlag = tblPr?.['@_firstRow'] === '1' || tblPr?.['@_firstRow'] === 1;
+
+      const rows: string[][] = [];
+      const tableCellStyles: SlideTableCellStyle[][] = [];
+      const trNodes = asArray(tbl['a:tr'] as Record<string, unknown> | Record<string, unknown>[]);
+
+      for (let ri = 0; ri < trNodes.length; ri += 1) {
+        const tr = trNodes[ri];
+        const cells: string[] = [];
+        const styleRow: SlideTableCellStyle[] = [];
+        for (const tc of asArray(tr['a:tc'] as Record<string, unknown> | Record<string, unknown>[])) {
+          const tcPr = tc['a:tcPr'] as Record<string, unknown> | undefined;
+          const cellFill = extractFillColor(tcPr, slideTheme).color;
+          const cellVAlign = mapOoxmlAnchor(tcPr?.['@_anchor']) ?? 'middle';
+
+          const txBody = tc['a:txBody'] as Record<string, unknown> | undefined;
+          const textLines: string[] = [];
+          let cellColor: string | undefined;
+          let cellAlign: 'left' | 'center' | 'right' | undefined;
+          let cellFontSize: number | undefined;
+          let hasCellText = false;
+          let cellAllBold = true;
+          let cellAllItalic = true;
+
+          for (const p of asArray(txBody?.['a:p'] as Record<string, unknown> | Record<string, unknown>[])) {
+            const info = extractTextFromParagraphNode(p, slideTheme, avgScale);
+            if (info.hasText) {
+              hasCellText = true;
+              textLines.push(info.text.trim());
+              if (!info.allBold) cellAllBold = false;
+              if (!info.allItalic) cellAllItalic = false;
+            }
+            if (info.color && !cellColor) cellColor = info.color;
+            if (info.align && !cellAlign) cellAlign = info.align;
+            if (info.fontSize && !cellFontSize) cellFontSize = info.fontSize;
+          }
+          cells.push(textLines.join('\n'));
+          styleRow.push({
+            bgColor: cellFill,
+            color:
+              cellColor ??
+              (cellFill ? (isDarkHex(cellFill) ? '#f4f4f5' : '#09090b') : '#09090b'),
+            bold: hasCellText ? cellAllBold || (firstRowFlag && ri === 0 && !cellFill) : false,
+            italic: hasCellText ? cellAllItalic : false,
+            align: cellAlign ?? 'left',
+            vAlign: cellVAlign,
+            fontSize: cellFontSize,
+          });
+        }
+        if (cells.length) {
+          rows.push(cells);
+          tableCellStyles.push(styleRow);
+        }
+      }
+      if (rows.length === 0) return;
+
+      const rect = projectRect(
+        t,
+        Number(off?.['@_x'] ?? 0) || 0,
+        Number(off?.['@_y'] ?? 0) || 0,
+        Number(ext?.['@_cx'] ?? 0) || 8000000,
+        Number(ext?.['@_cy'] ?? 0) || 3000000,
+        120,
+        60
+      );
+
+      elements.push({
+        id: `el-${crypto.randomUUID().slice(0, 8)}`,
+        type: 'table',
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        rows,
+        tableColWidths,
+        tableCellStyles,
+        zIndex: zCounter++,
+      });
+    };
+
+    const processTree = async (
+      tree: Record<string, unknown> | undefined,
+      ordTree: OrderedXmlNode | undefined,
+      t: SlideTransform
+    ) => {
       if (!tree) return;
       const avgScale = (Math.abs(t.scaleX) + Math.abs(t.scaleY)) / 2;
 
-      // 1. Shapes & Text Boxes (p:sp)
-      for (const sp of asArray(tree['p:sp'] as Record<string, unknown> | Record<string, unknown>[])) {
-        const nvSpPr = sp['p:nvSpPr'] as Record<string, unknown> | undefined;
-        const nvPr = nvSpPr?.['p:nvPr'] as Record<string, unknown> | undefined;
-        const ph = nvPr?.['p:ph'] as Record<string, unknown> | undefined;
-        const phType = String(ph?.['@_type'] ?? '');
-        const phIdx = ph?.['@_idx'] !== undefined ? String(ph['@_idx']) : '';
-        const phLayout =
-          placeholders.get(phType && phIdx ? `${phType}:${phIdx}` : phType) ??
-          placeholders.get(phType);
-
-        const spPr = sp['p:spPr'] as Record<string, unknown> | undefined;
-        const xfrm = spPr?.['a:xfrm'] as Record<string, unknown> | undefined;
-        const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
-        const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
-
-        const emuX = off?.['@_x'] !== undefined ? Number(off['@_x']) : (phLayout?.x ?? 0);
-        const emuY = off?.['@_y'] !== undefined ? Number(off['@_y']) : (phLayout?.y ?? 0);
-        const emuCx = ext?.['@_cx'] !== undefined ? Number(ext['@_cx']) : (phLayout?.cx ?? 4000000);
-        const emuCy = ext?.['@_cy'] !== undefined ? Number(ext['@_cy']) : (phLayout?.cy ?? 900000);
-        const rot = xfrm?.['@_rot'] ? Math.round(Number(xfrm['@_rot']) / 60000) : undefined;
-
-        const prstGeom = spPr?.['a:prstGeom'] as Record<string, unknown> | undefined;
-        const prst = String(prstGeom?.['@_prst'] ?? '');
-        const isLineShape = prst === 'line' || prst.startsWith('straightConnector');
-
-        const pStyle = sp['p:style'] as Record<string, unknown> | undefined;
-        const directFill = extractFillColor(spPr, slideTheme);
-        let shapeFill = directFill.color;
-        if (!shapeFill && !directFill.explicitNoFill) {
-          const fillRef = pStyle?.['a:fillRef'] as Record<string, unknown> | undefined;
-          if (fillRef && Number(fillRef['@_idx'] ?? 0) > 0) {
-            shapeFill = extractColorFromFill(fillRef, slideTheme);
-          }
-        }
-
-        const ln = spPr?.['a:ln'] as Record<string, unknown> | undefined;
-        const lnFill = extractFillColor(ln, slideTheme);
-        let borderColor = lnFill.color;
-        let borderWidth: number | undefined;
-        if (ln && !lnFill.explicitNoFill && ln['@_w']) {
-          borderWidth = Math.max(1, Math.min(8, Math.round(Number(ln['@_w']) * avgScale)));
-        }
-        if (!borderColor && !lnFill.explicitNoFill && !ph) {
-          const lnRef = pStyle?.['a:lnRef'] as Record<string, unknown> | undefined;
-          if (lnRef && Number(lnRef['@_idx'] ?? 0) > 0) {
-            const c = extractColorFromFill(lnRef, slideTheme);
-            if (c) {
-              borderColor = c;
-              borderWidth = borderWidth ?? 1;
-            }
-          }
-        }
-        if (borderColor && !borderWidth) borderWidth = 1;
-
-        const txBody = sp['p:txBody'] as Record<string, unknown> | undefined;
-        const bodyPr = txBody?.['a:bodyPr'] as Record<string, unknown> | undefined;
-        const normAutofit = bodyPr?.['a:normAutofit'] as Record<string, unknown> | undefined;
-        const autoFitScale = normAutofit?.['@_fontScale']
-          ? Math.max(0.4, Math.min(1, Number(normAutofit['@_fontScale']) / 100000))
-          : 1;
-        const vAlign =
-          mapOoxmlAnchor(bodyPr?.['@_anchor']) ??
-          phLayout?.vAlign ??
-          (shapeFill ? 'middle' : 'top');
-        const padT = Math.max(
-          0,
-          Math.min(32, Math.round((Number(bodyPr?.['@_tIns'] ?? 45720) || 0) * avgScale))
-        );
-        const padR = Math.max(
-          0,
-          Math.min(32, Math.round((Number(bodyPr?.['@_rIns'] ?? 91440) || 0) * avgScale))
-        );
-        const padB = Math.max(
-          0,
-          Math.min(32, Math.round((Number(bodyPr?.['@_bIns'] ?? 45720) || 0) * avgScale))
-        );
-        const padL = Math.max(
-          0,
-          Math.min(32, Math.round((Number(bodyPr?.['@_lIns'] ?? 91440) || 0) * avgScale))
-        );
-
-        const paras = asArray(txBody?.['a:p'] as Record<string, unknown> | Record<string, unknown>[]);
-        const lines: string[] = [];
-        let firstFontSize: number | undefined;
-        let hasAnyText = false;
-        let allParasBold = true;
-        let allParasItalic = true;
-        let allParasUnderline = true;
-        let textColor: string | undefined;
-        let fontFamily: string | undefined;
-        let textAlign: 'left' | 'center' | 'right' | undefined;
-        let lineHeight: number | undefined;
-
-        for (const p of paras) {
-          const info = extractTextFromParagraphNode(p, slideTheme, avgScale * autoFitScale);
-          if (info.hasText) {
-            lines.push(info.text);
-            hasAnyText = true;
-            if (!info.allBold) allParasBold = false;
-            if (!info.allItalic) allParasItalic = false;
-            if (!info.allUnderline) allParasUnderline = false;
-          } else if (lines.length > 0 && p !== paras[paras.length - 1]) {
-            lines.push('');
-          }
-          if (info.fontSize && !firstFontSize) firstFontSize = info.fontSize;
-          if (info.color && !textColor) textColor = info.color;
-          if (info.fontFamily && !fontFamily) fontFamily = info.fontFamily;
-          if (info.align && !textAlign) textAlign = info.align;
-          if (info.lineHeight && !lineHeight) lineHeight = info.lineHeight;
-        }
-
-        if (!textColor) {
-          const fontRef = pStyle?.['a:fontRef'] as Record<string, unknown> | undefined;
-          const refColor = extractColorFromFill(fontRef, slideTheme);
-          if (refColor) textColor = refColor;
-        }
-
-        const combinedText = lines.join('\n').trim();
-        if (!combinedText && !shapeFill && !borderColor && !isLineShape) continue;
-
-        const isTitle = phType === 'title' || phType === 'ctrTitle';
-        if (isTitle && combinedText) {
-          detectedTitle = combinedText.split('\n')[0].slice(0, 48);
-        }
-
-        const elType: SlideElement['type'] =
-          prst === 'ellipse'
-            ? 'circle'
-            : isLineShape
-              ? 'line'
-              : prst === 'roundRect'
-                ? 'callout'
-                : shapeFill || borderColor
-                  ? 'rect'
-                  : isTitle
-                    ? 'heading'
-                    : 'text';
-
-        const rect = projectRect(
-          t,
-          emuX,
-          emuY,
-          emuCx,
-          emuCy,
-          isLineShape ? 4 : 4,
-          isLineShape ? 2 : 4
-        );
-
-        const defaultFontPt = phLayout?.fontSizePt ?? (isTitle ? 36 : 16);
-        const computedFontSize =
-          firstFontSize ?? Math.max(9, Math.min(96, Math.round(defaultFontPt * avgScale * EMU_PER_PT)));
-        const resolvedBold =
-          hasAnyText && allParasBold
-            ? true
-            : isTitle && phLayout?.bold !== false && !hasAnyText
-              ? true
-              : false;
-        const resolvedTextColor =
-          textColor ??
-          phLayout?.color ??
-          (shapeFill ? (isDarkHex(shapeFill) ? '#f4f4f5' : '#09090b') : defaultTextColor);
-
-        elements.push({
-          id: `el-${crypto.randomUUID().slice(0, 8)}`,
-          type: elType,
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: rect.h,
-          text: combinedText,
-          fontSize: computedFontSize,
-          fontWeight: resolvedBold ? 'bold' : 'normal',
-          fontStyle: hasAnyText && allParasItalic ? 'italic' : 'normal',
-          textDecoration: hasAnyText && allParasUnderline ? 'underline' : 'none',
-          fontFamily: fontFamily ?? slideTheme.minorFont,
-          textAlign: textAlign ?? phLayout?.align ?? (isTitle ? 'left' : 'left'),
-          verticalAlign: vAlign,
-          lineHeight,
-          padding: [padT, padR, padB, padL],
-          color: resolvedTextColor,
-          bgColor: shapeFill,
-          borderColor,
-          borderWidth,
-          borderRadius: elType === 'callout' ? 10 : elType === 'circle' ? undefined : 0,
-          rotation: rot && rot !== 0 ? rot : undefined,
-          zIndex: zCounter++,
-        });
-      }
-
-      // 1b. Connectors (p:cxnSp)
-      for (const cxn of asArray(
-        tree['p:cxnSp'] as Record<string, unknown> | Record<string, unknown>[]
-      )) {
-        const spPr = cxn['p:spPr'] as Record<string, unknown> | undefined;
-        const xfrm = spPr?.['a:xfrm'] as Record<string, unknown> | undefined;
-        const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
-        const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
-        const ln = spPr?.['a:ln'] as Record<string, unknown> | undefined;
-        const lnFill = extractFillColor(ln, slideTheme);
-        if (lnFill.explicitNoFill) continue;
-        const borderWidth = ln?.['@_w']
-          ? Math.max(1, Math.min(8, Math.round(Number(ln['@_w']) * avgScale)))
-          : 2;
-        const rect = projectRect(
-          t,
-          Number(off?.['@_x'] ?? 0) || 0,
-          Number(off?.['@_y'] ?? 0) || 0,
-          Number(ext?.['@_cx'] ?? 0) || 1000000,
-          Math.max(Number(ext?.['@_cy'] ?? 0) || 0, 20000),
-          4,
-          2
-        );
-        elements.push({
-          id: `el-${crypto.randomUUID().slice(0, 8)}`,
-          type: 'line',
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: Math.max(2, rect.h),
-          borderColor: lnFill.color ?? defaultTextColor,
-          borderWidth,
-          color: lnFill.color ?? defaultTextColor,
-          zIndex: zCounter++,
-        });
-      }
-
-      // 2. Embedded Pictures (p:pic -> ppt/media/*)
-      for (const pic of asArray(tree['p:pic'] as Record<string, unknown> | Record<string, unknown>[])) {
-        const spPr = pic['p:spPr'] as Record<string, unknown> | undefined;
-        const xfrm = spPr?.['a:xfrm'] as Record<string, unknown> | undefined;
-        const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
-        const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
-
-        const blipFill = pic['p:blipFill'] as Record<string, unknown> | undefined;
-        const blip = blipFill?.['a:blip'] as Record<string, unknown> | undefined;
-        const rId = String(blip?.['@_r:embed'] ?? '');
-        const rel = slideRels.get(rId);
-        if (!rel?.target) continue;
-
-        const mediaPath = resolveRelPath('ppt/slides', rel.target);
-        const mediaFile = zip.file(mediaPath);
-        if (!mediaFile) continue;
-
-        const mime = mimeFromExt(mediaPath);
-        if (!mime) continue;
-        const b64 = await safeReadZipBase64(mediaFile, budget);
-        if (!b64 || b64.length > 2 * 1024 * 1024) continue;
-
-        const rect = projectRect(
-          t,
-          Number(off?.['@_x'] ?? 0) || 0,
-          Number(off?.['@_y'] ?? 0) || 0,
-          Number(ext?.['@_cx'] ?? 0) || 4000000,
-          Number(ext?.['@_cy'] ?? 0) || 3000000,
-          24,
-          24
-        );
-        const rot = xfrm?.['@_rot'] ? Math.round(Number(xfrm['@_rot']) / 60000) : undefined;
-
-        elements.push({
-          id: `el-${crypto.randomUUID().slice(0, 8)}`,
-          type: 'image',
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: rect.h,
-          rotation: rot && rot !== 0 ? rot : undefined,
-          src: `data:${mime};base64,${b64}`,
-          zIndex: zCounter++,
-        });
-      }
-
-      // 3. Tables (p:graphicFrame -> a:tbl)
-      for (const gf of asArray(
-        tree['p:graphicFrame'] as Record<string, unknown> | Record<string, unknown>[]
-      )) {
-        const xfrm = gf['p:xfrm'] as Record<string, unknown> | undefined;
-        const off = xfrm?.['a:off'] as Record<string, unknown> | undefined;
-        const ext = xfrm?.['a:ext'] as Record<string, unknown> | undefined;
-        const graphic = gf['a:graphic'] as Record<string, unknown> | undefined;
-        const gData = graphic?.['a:graphicData'] as Record<string, unknown> | undefined;
-        const tbl = gData?.['a:tbl'] as Record<string, unknown> | undefined;
-        if (!tbl) continue;
-
-        const tblGrid = tbl['a:tblGrid'] as Record<string, unknown> | undefined;
-        const gridCols = asArray(
-          tblGrid?.['a:gridCol'] as Record<string, unknown> | Record<string, unknown>[]
-        )
-          .map((gc) => Number(gc['@_w']))
-          .filter((n) => Number.isFinite(n) && n > 0);
-        const gridSum = gridCols.reduce((a, b) => a + b, 0);
-        const tableColWidths =
-          gridCols.length > 0 && gridSum > 0
-            ? gridCols.map((w) => Number(((w / gridSum) * 100).toFixed(2)))
-            : undefined;
-
-        const tblPr = tbl['a:tblPr'] as Record<string, unknown> | undefined;
-        const firstRowFlag = tblPr?.['@_firstRow'] === '1' || tblPr?.['@_firstRow'] === 1;
-
-        const rows: string[][] = [];
-        const tableCellStyles: SlideTableCellStyle[][] = [];
-        const trNodes = asArray(tbl['a:tr'] as Record<string, unknown> | Record<string, unknown>[]);
-
-        for (let ri = 0; ri < trNodes.length; ri += 1) {
-          const tr = trNodes[ri];
-          const cells: string[] = [];
-          const styleRow: SlideTableCellStyle[] = [];
-          for (const tc of asArray(tr['a:tc'] as Record<string, unknown> | Record<string, unknown>[])) {
-            const tcPr = tc['a:tcPr'] as Record<string, unknown> | undefined;
-            const cellFill = extractFillColor(tcPr, slideTheme).color;
-            const cellVAlign = mapOoxmlAnchor(tcPr?.['@_anchor']) ?? 'middle';
-
-            const txBody = tc['a:txBody'] as Record<string, unknown> | undefined;
-            const textLines: string[] = [];
-            let cellColor: string | undefined;
-            let cellAlign: 'left' | 'center' | 'right' | undefined;
-            let cellFontSize: number | undefined;
-            let hasCellText = false;
-            let cellAllBold = true;
-            let cellAllItalic = true;
-
-            for (const p of asArray(txBody?.['a:p'] as Record<string, unknown> | Record<string, unknown>[])) {
-              const info = extractTextFromParagraphNode(p, slideTheme, avgScale);
-              if (info.hasText) {
-                hasCellText = true;
-                textLines.push(info.text.trim());
-                if (!info.allBold) cellAllBold = false;
-                if (!info.allItalic) cellAllItalic = false;
-              }
-              if (info.color && !cellColor) cellColor = info.color;
-              if (info.align && !cellAlign) cellAlign = info.align;
-              if (info.fontSize && !cellFontSize) cellFontSize = info.fontSize;
-            }
-            cells.push(textLines.join('\n'));
-            styleRow.push({
-              bgColor: cellFill,
-              color:
-                cellColor ??
-                (cellFill ? (isDarkHex(cellFill) ? '#f4f4f5' : '#09090b') : '#09090b'),
-              bold: hasCellText ? cellAllBold || (firstRowFlag && ri === 0 && !cellFill) : false,
-              italic: hasCellText ? cellAllItalic : false,
-              align: cellAlign ?? 'left',
-              vAlign: cellVAlign,
-              fontSize: cellFontSize,
-            });
-          }
-          if (cells.length) {
-            rows.push(cells);
-            tableCellStyles.push(styleRow);
-          }
-        }
-        if (rows.length === 0) continue;
-
-        const rect = projectRect(
-          t,
-          Number(off?.['@_x'] ?? 0) || 0,
-          Number(off?.['@_y'] ?? 0) || 0,
-          Number(ext?.['@_cx'] ?? 0) || 8000000,
-          Number(ext?.['@_cy'] ?? 0) || 3000000,
-          120,
-          60
-        );
-
-        elements.push({
-          id: `el-${crypto.randomUUID().slice(0, 8)}`,
-          type: 'table',
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: rect.h,
-          rows,
-          tableColWidths,
-          tableCellStyles,
-          zIndex: zCounter++,
-        });
-      }
-
-      // 4. Group Shapes (p:grpSp) — apply OOXML child-to-group coordinate transform!
-      for (const grp of asArray(
-        tree['p:grpSp'] as Record<string, unknown> | Record<string, unknown>[]
-      )) {
+      const dispatchGroup = async (
+        grp: Record<string, unknown>,
+        ordGrp: OrderedXmlNode | undefined
+      ) => {
         const grpSpPr = grp['p:grpSpPr'] as Record<string, unknown> | undefined;
         const gXfrm = grpSpPr?.['a:xfrm'] as Record<string, unknown> | undefined;
         const gOff = gXfrm?.['a:off'] as Record<string, unknown> | undefined;
@@ -2916,13 +3164,48 @@ export async function importPptxToYDoc(
           offsetX: t.offsetX + t.scaleX * (grpOffX - childOffX * chScaleX),
           offsetY: t.offsetY + t.scaleY * (grpOffY - childOffY * chScaleY),
         };
-        await processTree(grp, childTransform);
+        await processTree(grp, ordGrp, childTransform);
+      };
+
+      const spList = asArray(tree['p:sp'] as Record<string, unknown> | Record<string, unknown>[]);
+      const cxnList = asArray(tree['p:cxnSp'] as Record<string, unknown> | Record<string, unknown>[]);
+      const picList = asArray(tree['p:pic'] as Record<string, unknown> | Record<string, unknown>[]);
+      const gfList = asArray(tree['p:graphicFrame'] as Record<string, unknown> | Record<string, unknown>[]);
+      const grpList = asArray(tree['p:grpSp'] as Record<string, unknown> | Record<string, unknown>[]);
+
+      // Traverse children in exact XML painter's-algorithm order so background images stay behind text
+      if (ordTree) {
+        const idxMap: Record<string, number> = {
+          'p:sp': 0,
+          'p:cxnSp': 0,
+          'p:pic': 0,
+          'p:graphicFrame': 0,
+          'p:grpSp': 0,
+        };
+        for (const child of oxChildren(ordTree)) {
+          const tag = oxTag(child);
+          if (!tag || !(tag in idxMap)) continue;
+          const idx = idxMap[tag];
+          idxMap[tag] = idx + 1;
+          if (tag === 'p:sp' && spList[idx]) processSp(spList[idx], child, t, avgScale);
+          else if (tag === 'p:cxnSp' && cxnList[idx]) processCxn(cxnList[idx], t, avgScale);
+          else if (tag === 'p:pic' && picList[idx]) await processPic(picList[idx], t);
+          else if (tag === 'p:graphicFrame' && gfList[idx]) processGraphicFrame(gfList[idx], t, avgScale);
+          else if (tag === 'p:grpSp' && grpList[idx]) await dispatchGroup(grpList[idx], child);
+        }
+        return;
       }
+
+      for (const sp of spList) processSp(sp, undefined, t, avgScale);
+      for (const cxn of cxnList) processCxn(cxn, t, avgScale);
+      for (const pic of picList) await processPic(pic, t);
+      for (const gf of gfList) processGraphicFrame(gf, t, avgScale);
+      for (const grp of grpList) await dispatchGroup(grp, undefined);
     };
 
-    await processTree(spTree, rootTransform);
+    await processTree(spTree, orderedSpTree, rootTransform);
 
-    // Check matching notesSlide via rels
+    // Check matching notesSlide via rels (skip slide number, header, footer, date placeholders)
     let notes = '';
     for (const rel of slideRels.values()) {
       if (rel.target.includes('notesSlide')) {
@@ -2937,6 +3220,13 @@ export async function importPptxToYDoc(
           for (const nSp of asArray(
             nTree?.['p:sp'] as Record<string, unknown> | Record<string, unknown>[]
           )) {
+            const nPh = ((nSp['p:nvSpPr'] as Record<string, unknown> | undefined)?.[
+              'p:nvPr'
+            ] as Record<string, unknown> | undefined)?.['p:ph'] as
+              | Record<string, unknown>
+              | undefined;
+            const nPhType = String(nPh?.['@_type'] ?? '');
+            if (['sldNum', 'hdr', 'ftr', 'dt'].includes(nPhType)) continue;
             const nTx = nSp['p:txBody'] as Record<string, unknown> | undefined;
             for (const p of asArray(nTx?.['a:p'] as Record<string, unknown> | Record<string, unknown>[])) {
               const info = extractTextFromParagraphNode(p, slideTheme, fitScale);

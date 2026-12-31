@@ -3,7 +3,11 @@ import { X } from 'lucide-react';
 import { LoadingSpinner } from '@/components/ui/empty-state';
 import { updateProfilePreferences } from '@/services/api';
 import { getAudioPreferences, saveAudioPreferences } from '@/services/audioPrefs';
-import type { CameraDeviceInfo } from '@/services/cameraManager';
+import {
+  type CameraDeviceInfo,
+  VIDEO_QUALITY_PROFILES,
+  type VideoQualityTier,
+} from '@/services/cameraManager';
 import type { AudioDeviceInfo } from '@/services/voiceEngine';
 import type {
   Participant,
@@ -31,6 +35,9 @@ interface MeetingModalsProps {
   connStatus: string;
   micMode: string;
   camOn: boolean;
+  audioOnly: boolean;
+  videoQuality: VideoQualityTier;
+  onToggleAudioOnly: (enabled: boolean) => void;
   formattedTime: string;
   audioDevices: AudioDeviceInfo[];
   selectedDeviceId: string;
@@ -93,6 +100,9 @@ export function MeetingModals({
   connStatus,
   micMode,
   camOn,
+  audioOnly,
+  videoQuality,
+  onToggleAudioOnly,
   formattedTime,
   audioDevices,
   selectedDeviceId,
@@ -110,6 +120,7 @@ export function MeetingModals({
   const [abuseReason, setAbuseReason] = useState('');
   const [joinMuted, setJoinMuted] = useState(initialPrefs.joinMuted);
   const [joinCameraOff, setJoinCameraOff] = useState(initialPrefs.joinCameraOff);
+  const [audioOnlyDraft, setAudioOnlyDraft] = useState(audioOnly);
   const [pushToTalk, setPushToTalk] = useState(initialPrefs.pushToTalk);
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -132,8 +143,12 @@ export function MeetingModals({
       defaultCameraDeviceId: selectedCameraId,
       joinMuted,
       joinCameraOff,
+      audioOnlyMode: audioOnlyDraft,
       pushToTalk,
     });
+    if (audioOnlyDraft !== audioOnly) {
+      onToggleAudioOnly(audioOnlyDraft);
+    }
     try {
       await updateProfilePreferences({
         defaultMicDeviceId: selectedDeviceId,
@@ -337,7 +352,13 @@ export function MeetingModals({
               <div className="flex justify-between">
                 <span className="text-slate-600">Camera</span>
                 <span className="font-mono font-medium text-slate-900">
-                  {camOn ? 'On' : 'Off'}
+                  {audioOnly ? 'Audio-only' : camOn ? 'On' : 'Off'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-600">Video Quality</span>
+                <span className="font-mono font-medium text-slate-900">
+                  {audioOnly ? 'Disabled (Audio-only)' : VIDEO_QUALITY_PROFILES[videoQuality].label}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -418,6 +439,16 @@ export function MeetingModals({
                 type="checkbox"
                 checked={joinCameraOff}
                 onChange={(e) => setJoinCameraOff(e.target.checked)}
+                className="accent-[#7c5dfa]"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-2 rounded-xl glass-subpanel px-3 py-2.5 cursor-pointer">
+              <span>Audio-only mode (save bandwidth)</span>
+              <input
+                type="checkbox"
+                checked={audioOnlyDraft}
+                onChange={(e) => setAudioOnlyDraft(e.target.checked)}
                 className="accent-[#7c5dfa]"
               />
             </label>

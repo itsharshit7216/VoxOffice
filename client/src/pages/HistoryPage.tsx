@@ -13,10 +13,13 @@ import {
   Plus,
   Presentation,
   RefreshCw,
+  Trash2,
 } from 'lucide-react';
 import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
 import { LoaderOne } from '@/components/ui/loader';
 import {
+  deleteMeetingRoom,
+  deleteWorkspaceFile,
   downloadRoomExport,
   fetchMeetingHistory,
   fetchWorkspaceFiles,
@@ -38,6 +41,9 @@ export function HistoryPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [confirmDeleteMeeting, setConfirmDeleteMeeting] = useState<UnifiedHistoryRow | null>(null);
+  const [deletingMeetingCode, setDeletingMeetingCode] = useState<string | null>(null);
+  const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -74,11 +80,49 @@ export function HistoryPage() {
     }
   };
 
+  const handleDeleteMeeting = async (item: UnifiedHistoryRow) => {
+    setExportError(null);
+    setDeletingMeetingCode(item.code);
+    try {
+      await deleteMeetingRoom(item.code);
+      setHistoryItems((prev) => prev.filter((h) => h.roomId !== item.roomId));
+      setFileItems((prev) => prev.filter((f) => f.roomId !== item.roomId));
+      setConfirmDeleteMeeting(null);
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'Failed to delete meeting.'
+      );
+    } finally {
+      setDeletingMeetingCode(null);
+    }
+  };
+
+  const handleDeleteFile = async (roomId: string, fileId: string) => {
+    setExportError(null);
+    setDeletingFileId(fileId);
+    try {
+      await deleteWorkspaceFile(fileId);
+      setHistoryItems((prev) =>
+        prev.map((h) =>
+          h.roomId === roomId
+            ? { ...h, meetingFiles: (h.meetingFiles ?? []).filter((f) => f.id !== fileId) }
+            : h
+        )
+      );
+    } catch (err) {
+      setExportError(
+        err instanceof Error ? err.message : 'Failed to delete file.'
+      );
+    } finally {
+      setDeletingFileId(null);
+    }
+  };
+
   useEffect(() => {
     void load();
     return subscribeToSupabaseTables(
       'history-unified-sync',
-      ['rooms', 'participants', 'room_documents', 'chat_messages', 'audit_logs'],
+      ['rooms', 'participants', 'room_documents', 'meeting_files', 'chat_messages', 'audit_logs'],
       () => {
         void load();
       }
@@ -346,60 +390,138 @@ export function HistoryPage() {
                             <ExternalLink className="h-3 w-3" />
                           </Link>
                         )}
+
+                        {item.isHost && (
+                          <button
+                            type="button"
+                            disabled={deletingMeetingCode === item.code}
+                            onClick={() => setConfirmDeleteMeeting(item)}
+                            title="Delete meeting"
+                            aria-label={`Delete meeting ${item.title}`}
+                            className="p-1.5 rounded-lg glass-btn-secondary disabled:opacity-50 text-slate-600 hover:bg-rose-500/15 hover:text-rose-700 hover:border-rose-400/40 transition"
+                          >
+                            {deletingMeetingCode === item.code ? (
+                              <LoadingSpinner className="h-3.5 w-3.5" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     {open && (
-                      <div className="px-11 pb-4 pt-2 grid grid-cols-1 md:grid-cols-2 gap-4 border-t border-white/30 bg-white/[0.04]">
+                      <div className="px-11 pb-4 pt-2 space-y-4 border-t border-white/30 bg-white/[0.04]">
+                        {/* Saved files in this meeting */}
                         <div className="space-y-1.5 pt-2">
                           <div className="text-[11px] font-semibold text-slate-700 flex items-center gap-1">
-                            <BookmarkCheck className="h-3.5 w-3.5 text-emerald-600" />
-                            Official decisions ({item.decisions.length})
+                            <FileText className="h-3.5 w-3.5 text-[#7c5dfa]" />
+                            Saved files ({item.meetingFiles?.length ?? 0})
                           </div>
-                          {item.decisions.length === 0 ? (
+                          {!item.meetingFiles || item.meetingFiles.length === 0 ? (
                             <div className="rounded-lg glass-subpanel px-3 py-2 text-[11px] text-slate-600">
-                              No decisions pinned in this meeting.
+                              No individual saved files found for this meeting.
                             </div>
                           ) : (
-                            item.decisions.map((d) => (
-                              <div
-                                key={d.id}
-                                className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 backdrop-blur-md p-2.5 text-xs text-slate-900"
-                              >
-                                <div className="text-[10px] font-medium text-emerald-800 mb-0.5">
-                                  {d.senderName}
-                                </div>
-                                {d.content}
-                              </div>
-                            ))
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                              {item.meetingFiles.map((file) => {
+                                const busy = deletingFileId === file.id;
+                                return (
+                                  <div
+                                    key={file.id}
+                                    className="rounded-lg glass-subpanel px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      {file.workspace === 'slides' ? (
+                                        <Presentation className="h-3.5 w-3.5 text-slate-600 shrink-0" />
+                                      ) : (
+                                        <FileText className="h-3.5 w-3.5 text-slate-600 shrink-0" />
+                                      )}
+                                      <div className="min-w-0">
+                                        <div className="font-medium text-slate-900 truncate">
+                                          {file.title}
+                                        </div>
+                                        <div className="text-[10px] text-slate-600 truncate">
+                                          {file.workspace === 'slides' ? 'PPT' : 'Word'} · By{' '}
+                                          {file.ownerName} ·{' '}
+                                          {new Date(file.updatedAt).toLocaleDateString()}
+                                        </div>
+                                      </div>
+                                    </div>
+                                    {file.canDelete && (
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void handleDeleteFile(item.roomId, file.id)}
+                                        aria-label={`Delete file ${file.title}`}
+                                        title="Delete file"
+                                        className="p-1.5 rounded-md hover:bg-rose-500/15 text-slate-600 hover:text-rose-700 disabled:opacity-50 transition shrink-0"
+                                      >
+                                        {busy ? (
+                                          <LoadingSpinner className="h-3.5 w-3.5" />
+                                        ) : (
+                                          <Trash2 className="h-3.5 w-3.5" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           )}
                         </div>
 
-                        <div className="space-y-1.5 pt-2">
-                          <div className="text-[11px] font-semibold text-slate-700">
-                            Host audit log
-                          </div>
-                          {item.auditLogs.length === 0 ? (
-                            <div className="rounded-lg glass-subpanel px-3 py-2 text-[11px] text-slate-600">
-                              No host events recorded.
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-semibold text-slate-700 flex items-center gap-1">
+                              <BookmarkCheck className="h-3.5 w-3.5 text-emerald-600" />
+                              Official decisions ({item.decisions.length})
                             </div>
-                          ) : (
-                            <div className="max-h-40 overflow-y-auto space-y-1">
-                              {item.auditLogs.map((log) => (
+                            {item.decisions.length === 0 ? (
+                              <div className="rounded-lg glass-subpanel px-3 py-2 text-[11px] text-slate-600">
+                                No decisions pinned in this meeting.
+                              </div>
+                            ) : (
+                              item.decisions.map((d) => (
                                 <div
-                                  key={log.id}
-                                  className="text-[11px] border-l border-white/40 pl-2.5 py-0.5"
+                                  key={d.id}
+                                  className="rounded-lg border border-emerald-500/35 bg-emerald-500/12 backdrop-blur-md p-2.5 text-xs text-slate-900"
                                 >
-                                  <span className="text-slate-900 font-medium">
-                                    {log.action.replace(/_/g, ' ')}
-                                  </span>{' '}
-                                  <span className="text-slate-600">
-                                    — {log.actorName} {log.details ? `(${log.details})` : ''}
-                                  </span>
+                                  <div className="text-[10px] font-medium text-emerald-800 mb-0.5">
+                                    {d.senderName}
+                                  </div>
+                                  {d.content}
                                 </div>
-                              ))}
+                              ))
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-semibold text-slate-700">
+                              Host audit log
                             </div>
-                          )}
+                            {item.auditLogs.length === 0 ? (
+                              <div className="rounded-lg glass-subpanel px-3 py-2 text-[11px] text-slate-600">
+                                No host events recorded.
+                              </div>
+                            ) : (
+                              <div className="max-h-40 overflow-y-auto space-y-1">
+                                {item.auditLogs.map((log) => (
+                                  <div
+                                    key={log.id}
+                                    className="text-[11px] border-l border-white/40 pl-2.5 py-0.5"
+                                  >
+                                    <span className="text-slate-900 font-medium">
+                                      {log.action.replace(/_/g, ' ')}
+                                    </span>{' '}
+                                    <span className="text-slate-600">
+                                      — {log.actorName} {log.details ? `(${log.details})` : ''}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         </div>
                       </div>
                     )}
@@ -410,6 +532,55 @@ export function HistoryPage() {
           )}
         </section>
       </div>
+
+      {/* Confirm delete meeting modal */}
+      {confirmDeleteMeeting && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/25 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete meeting confirmation"
+        >
+          <div className="w-full max-w-md rounded-2xl glass-panel p-5 space-y-4 shadow-xl">
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-slate-900">Delete meeting permanently?</h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                This will permanently erase{' '}
+                <strong className="text-slate-900">{confirmDeleteMeeting.title}</strong> (
+                <span className="font-mono">{confirmDeleteMeeting.code}</span>), along with all
+                saved Word/PPT files, chat decisions, audit logs, and exported archives. This action
+                cannot be undone.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingMeetingCode !== null}
+                onClick={() => setConfirmDeleteMeeting(null)}
+                className="px-3 py-1.5 rounded-lg glass-btn-secondary text-xs font-medium text-slate-900"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingMeetingCode !== null}
+                onClick={() => void handleDeleteMeeting(confirmDeleteMeeting)}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-55 text-white text-xs font-medium inline-flex items-center gap-1.5 transition"
+              >
+                {deletingMeetingCode !== null ? (
+                  <>
+                    <LoadingSpinner className="h-3.5 w-3.5" /> Deleting...
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="h-3.5 w-3.5" /> Delete meeting
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
