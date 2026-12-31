@@ -29,6 +29,8 @@ import type {
   ToastNotice,
 } from '@/types';
 import {
+  DEFAULT_SHARE_SETTINGS,
+  canProposeFileChange,
   effectiveCanEditDoc,
   effectiveCanEditSlides,
   effectiveCanSpeak,
@@ -508,10 +510,30 @@ export function MeetingRoom({
 
   const isController = self.role === 'HOST' || self.role === 'CO_HOST';
   const isPresenterOrHost = isController || self.id === room.presenter.presenterId;
+  const isFileSharer = Boolean(room.presenter.isSharing) && room.presenter.presenterId === selfId;
+  const shareSettings = room.presenter.shareSettings ?? DEFAULT_SHARE_SETTINGS;
   const canUseTools = effectiveCanUseTools(room, self);
   const canEditDoc = effectiveCanEditDoc(room, self);
   const canEditSlides = effectiveCanEditSlides(room, self);
+  const canProposeDoc = canProposeFileChange(room, self, 'doc');
+  const canProposeSlides = canProposeFileChange(room, self, 'slides');
   const canSpeak = effectiveCanSpeak(room, self);
+  const docPendingChanges = (room.pendingFileChanges ?? []).filter((c) => c.workspace === 'doc');
+  const slidesPendingChanges = (room.pendingFileChanges ?? []).filter((c) => c.workspace === 'slides');
+
+  const getRestrictedReason = (workspace: 'doc' | 'slides'): string | undefined => {
+    if (
+      room.presenter.isSharing &&
+      room.presenter.activeWorkspace === workspace &&
+      room.presenter.presenterId !== selfId &&
+      shareSettings.editMode === 'selected' &&
+      !shareSettings.allowedEditorIds.includes(selfId) &&
+      (!self.authUserId || !shareSettings.allowedEditorIds.includes(self.authUserId))
+    ) {
+      return 'Only selected users can edit this shared file.';
+    }
+    return undefined;
+  };
 
   useEffect(() => {
     if (!canUseTools && (stageMode === 'doc' || stageMode === 'slides')) {
@@ -773,13 +795,22 @@ export function MeetingRoom({
               followPresenter={followPresenter}
               lockFreeRoam={room.policies.lockFreeRoam}
               onToggleFollow={setFollowPresenter}
-              isSharingFile={
-                Boolean(room.presenter.isSharing) &&
-                room.presenter.presenterId === selfId &&
-                room.presenter.activeWorkspace === 'slides'
-              }
+              isSharingFile={isFileSharer && room.presenter.activeWorkspace === 'slides'}
+              isSharer={isFileSharer && room.presenter.activeWorkspace === 'slides'}
+              canPropose={canProposeSlides}
+              restrictedReason={getRestrictedReason('slides')}
+              shareSettings={shareSettings}
+              participants={room.participants}
+              pendingChanges={slidesPendingChanges}
               onShareWindow={(slideIndex) => handleShareCurrentFile('slides', slideIndex)}
               onStopShareWindow={handleStopShareCurrentFile}
+              onUpdateShareSettings={(next) => clientRef.current?.sendUpdateShareSettings(next)}
+              onReviewChange={(changeId, decision, alwaysAllow) =>
+                clientRef.current?.sendReviewFileChange(changeId, decision, alwaysAllow)
+              }
+              onProposeChange={(summary, bytes) =>
+                clientRef.current?.sendProposeFileChange('slides', summary, bytes)
+              }
               laserCursors={laserCursors}
               onNotice={pushNotice}
             />
@@ -791,17 +822,27 @@ export function MeetingRoom({
               roomCode={room.code}
               token={token}
               authToken={supabaseToken}
+              selfId={selfId}
               selfName={self.name}
               selfColor={self.color}
               canEdit={canEditDoc}
+              canPropose={canProposeDoc}
+              isSharer={isFileSharer && room.presenter.activeWorkspace === 'doc'}
               isDocLocked={room.policies.docLocked}
-              isSharingFile={
-                Boolean(room.presenter.isSharing) &&
-                room.presenter.presenterId === selfId &&
-                room.presenter.activeWorkspace === 'doc'
-              }
+              restrictedReason={getRestrictedReason('doc')}
+              isSharingFile={isFileSharer && room.presenter.activeWorkspace === 'doc'}
+              shareSettings={shareSettings}
+              participants={room.participants}
+              pendingChanges={docPendingChanges}
               onShareWindow={() => handleShareCurrentFile('doc')}
               onStopShareWindow={handleStopShareCurrentFile}
+              onUpdateShareSettings={(next) => clientRef.current?.sendUpdateShareSettings(next)}
+              onReviewChange={(changeId, decision, alwaysAllow) =>
+                clientRef.current?.sendReviewFileChange(changeId, decision, alwaysAllow)
+              }
+              onProposeChange={(summary, bytes) =>
+                clientRef.current?.sendProposeFileChange('doc', summary, bytes)
+              }
               onNotice={pushNotice}
             />
           )}
@@ -1002,7 +1043,6 @@ export function MeetingRoom({
       {/* Bottom Meeting Controls Bar */}
       <div className="relative z-20">
         <MeetingBottomBar
-          roomCode={room.code}
           formattedTime={formattedTime}
           micMuted={micMuted}
           canSpeak={canSpeak}

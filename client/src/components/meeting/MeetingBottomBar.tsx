@@ -65,7 +65,6 @@ export const TARGET_LANGUAGES = [
 ];
 
 interface MeetingBottomBarProps {
-  roomCode: string;
   formattedTime: string;
   micMuted: boolean;
   canSpeak: boolean;
@@ -105,7 +104,6 @@ interface MeetingBottomBarProps {
 }
 
 export function MeetingBottomBar({
-  roomCode,
   formattedTime,
   micMuted,
   canSpeak,
@@ -178,11 +176,9 @@ export function MeetingBottomBar({
   return (
     <div ref={barRef} className="no-print relative border-t glass-bar px-3 sm:px-5 py-2.5 shrink-0">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Compact Timer & Code */}
-        <div className="hidden lg:flex items-center gap-2 text-xs text-slate-700 font-mono min-w-[140px]">
+        {/* Left: Compact Timer */}
+        <div className="hidden lg:flex items-center gap-2 text-xs text-slate-700 font-mono min-w-[80px]">
           <span>{formattedTime}</span>
-          <span className="text-slate-400">|</span>
-          <span className="font-semibold text-slate-900">{roomCode}</span>
         </div>
 
         {/* Center: Primary Call Controls */}

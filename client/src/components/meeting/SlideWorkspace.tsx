@@ -11,7 +11,6 @@ import {
   Heading,
   ImagePlus,
   Layers,
-  Lock,
   Minus,
   Plus,
   Presentation,
@@ -23,6 +22,7 @@ import {
   Trash2,
   Type,
 } from 'lucide-react';
+import * as Y from 'yjs';
 import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
 import { importPptxFile } from '@/services/api';
 import {
@@ -35,7 +35,16 @@ import {
   updateSlideMetaInYDoc,
   type RoomRealtimeClient,
 } from '@/services/roomClient';
-import type { LaserCursor, PresenterState, SlideData, SlideElement } from '@/types';
+import type {
+  LaserCursor,
+  Participant,
+  PendingFileChangeMeta,
+  PresenterState,
+  SharedFileEditSettings,
+  SlideData,
+  SlideElement,
+} from '@/types';
+import { PendingChangesBanner } from './PendingChangesBanner';
 import { ShareFileButton } from './ShareFileButton';
 
 interface SlideWorkspaceProps {
@@ -45,7 +54,10 @@ interface SlideWorkspaceProps {
   authToken?: string;
   selfId: string;
   canEdit: boolean;
+  canPropose: boolean;
+  isSharer: boolean;
   isSlidesLocked: boolean;
+  restrictedReason?: string;
   isPresenterOrHost: boolean;
   presenter: PresenterState;
   presenterName: string;
@@ -53,8 +65,14 @@ interface SlideWorkspaceProps {
   lockFreeRoam: boolean;
   onToggleFollow: (follow: boolean) => void;
   isSharingFile?: boolean;
+  shareSettings: SharedFileEditSettings;
+  participants: Participant[];
+  pendingChanges: PendingFileChangeMeta[];
   onShareWindow: (slideIndex: number) => void;
   onStopShareWindow: () => void;
+  onUpdateShareSettings: (next: SharedFileEditSettings) => void;
+  onReviewChange: (changeId: string, decision: 'approve' | 'reject', alwaysAllow?: boolean) => void;
+  onProposeChange: (summary: string, updateBytes: Uint8Array) => void;
   laserCursors: LaserCursor[];
   onNotice: (level: 'info' | 'warning' | 'error', message: string) => void;
 }
@@ -69,7 +87,10 @@ export function SlideWorkspace({
   authToken,
   selfId,
   canEdit,
+  canPropose,
+  isSharer,
   isSlidesLocked,
+  restrictedReason,
   isPresenterOrHost,
   presenter,
   presenterName,
@@ -77,11 +98,22 @@ export function SlideWorkspace({
   lockFreeRoam,
   onToggleFollow,
   isSharingFile = false,
+  shareSettings,
+  participants,
+  pendingChanges,
   onShareWindow,
   onStopShareWindow,
+  onUpdateShareSettings,
+  onReviewChange,
+  onProposeChange,
   laserCursors,
   onNotice,
 }: SlideWorkspaceProps) {
+  const [draftState, setDraftState] = useState<{ ydoc: Y.Doc; baseVector: Uint8Array } | null>(null);
+  const [draftSummary, setDraftSummary] = useState('');
+  const activeYdoc = draftState?.ydoc ?? client.slidesYdoc;
+  const effectiveCanEdit = canEdit || Boolean(draftState);
+
   const [slides, setSlides] = useState<SlideData[]>(() => readSlidesFromYDoc(client.slidesYdoc));
   const [localSlideIndex, setLocalSlideIndex] = useState(presenter.activeSlideIndex);
   const [selectedElId, setSelectedElId] = useState<string | null>(null);
@@ -98,15 +130,52 @@ export function SlideWorkspace({
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    return () => {
+      draftState?.ydoc.destroy();
+    };
+  }, [draftState]);
+
+  const startDraft = () => {
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(client.slidesYdoc));
+    const baseVector = Y.encodeStateVector(client.slidesYdoc);
+    setDraftSummary('');
+    setDraftState({ ydoc, baseVector });
+    setSelectedElId(null);
+    setEditingElId(null);
+  };
+
+  const discardDraft = () => {
+    setDraftState(null);
+    setDraftSummary('');
+    setSelectedElId(null);
+    setEditingElId(null);
+  };
+
+  const submitDraft = () => {
+    if (!draftState) return;
+    const diff = Y.encodeStateAsUpdate(draftState.ydoc, draftState.baseVector);
+    if (diff.byteLength <= 2) {
+      onNotice('warning', 'Make a change in your draft before submitting.');
+      return;
+    }
+    onProposeChange(draftSummary.trim() || 'Proposed slide edit', diff);
+    setDraftState(null);
+    setDraftSummary('');
+    setSelectedElId(null);
+    setEditingElId(null);
+  };
+
+  useEffect(() => {
     const sync = () => {
-      setSlides(readSlidesFromYDoc(client.slidesYdoc));
+      setSlides(readSlidesFromYDoc(activeYdoc));
     };
     sync();
-    client.slidesYdoc.on('update', sync);
+    activeYdoc.on('update', sync);
     return () => {
-      client.slidesYdoc.off('update', sync);
+      activeYdoc.off('update', sync);
     };
-  }, [client]);
+  }, [activeYdoc]);
 
   useEffect(() => {
     if (followPresenter || lockFreeRoam) {
@@ -178,12 +247,12 @@ export function SlideWorkspace({
   // Delete selected element with Delete/Backspace when not editing text
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!canEdit || !selectedElId || editingElId || !activeSlide) return;
+      if (!effectiveCanEdit || !selectedElId || editingElId || !activeSlide) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        deleteSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElId);
+        deleteSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElId);
         setSelectedElId(null);
       } else if (e.key === 'Escape') {
         setSelectedElId(null);
@@ -191,7 +260,7 @@ export function SlideWorkspace({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [canEdit, selectedElId, editingElId, activeSlide, client.slidesYdoc]);
+  }, [effectiveCanEdit, selectedElId, editingElId, activeSlide, activeYdoc]);
 
   const selectSlide = (idx: number) => {
     setSelectedElId(null);
@@ -213,7 +282,7 @@ export function SlideWorkspace({
     el: SlideElement,
     mode: 'move' | 'resize'
   ) => {
-    if (!canEdit || editingElId === el.id || laserMode) return;
+    if (!effectiveCanEdit || editingElId === el.id || laserMode) return;
     e.stopPropagation();
     setSelectedElId(el.id);
 
@@ -230,11 +299,11 @@ export function SlideWorkspace({
       if (mode === 'move') {
         const nx = Math.max(0, Math.min(SLIDE_W - origW, origX + dx));
         const ny = Math.max(0, Math.min(SLIDE_H - origH, origY + dy));
-        updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, el.id, { x: nx, y: ny });
+        updateSlideElementInYDoc(activeYdoc, activeSlide.id, el.id, { x: nx, y: ny });
       } else {
         const nw = Math.max(60, Math.min(SLIDE_W - origX, origW + dx));
         const nh = Math.max(32, Math.min(SLIDE_H - origY, origH + dy));
-        updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, el.id, { w: nw, h: nh });
+        updateSlideElementInYDoc(activeYdoc, activeSlide.id, el.id, { w: nw, h: nh });
       }
     };
 
@@ -248,7 +317,7 @@ export function SlideWorkspace({
   };
 
   const addElement = (kind: SlideElement['type']) => {
-    if (!canEdit || !activeSlide) return;
+    if (!effectiveCanEdit || !activeSlide) return;
     const maxZ = activeSlide.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
     const offset = (activeSlide.elements.length % 5) * 24;
     const isLightBg = activeSlide.background.toLowerCase() === '#ffffff';
@@ -359,7 +428,7 @@ export function SlideWorkspace({
       },
     };
 
-    const newId = addSlideElementInYDoc(client.slidesYdoc, activeSlide.id, presets[kind]);
+    const newId = addSlideElementInYDoc(activeYdoc, activeSlide.id, presets[kind]);
     setSelectedElId(newId);
     setLaserMode(false);
   };
@@ -370,7 +439,7 @@ export function SlideWorkspace({
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !activeSlide || !canEdit) return;
+    if (!file || !activeSlide || !effectiveCanEdit) return;
     if (file.size > MAX_IMAGE_BYTES) {
       onNotice('warning', 'Slide images must be 2 MB or smaller.');
       return;
@@ -380,7 +449,7 @@ export function SlideWorkspace({
       const dataUrl = String(reader.result || '');
       if (!dataUrl) return;
       const maxZ = activeSlide.elements.reduce((m, el) => Math.max(m, el.zIndex), 0);
-      const id = addSlideElementInYDoc(client.slidesYdoc, activeSlide.id, {
+      const id = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
         type: 'image',
         x: 240,
         y: 140,
@@ -432,7 +501,7 @@ export function SlideWorkspace({
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-transparent">
       {/* Toolbar */}
-      <div className="no-print border-b glass-bar px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="no-print relative z-30 border-b glass-bar px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md glass-subpanel text-xs text-slate-900">
             <Radio className="h-3 w-3 text-emerald-600" />
@@ -458,7 +527,7 @@ export function SlideWorkspace({
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
-          {canEdit && (
+          {effectiveCanEdit && (
             <>
               <button
                 type="button"
@@ -547,7 +616,7 @@ export function SlideWorkspace({
             className="hidden"
             onChange={handleImportPptx}
           />
-          {canEdit && (
+          {canEdit && !draftState && (
             <button
               type="button"
               disabled={importing}
@@ -565,8 +634,14 @@ export function SlideWorkspace({
           <ShareFileButton
             isSharing={isSharingFile}
             shareTitle="Show this slide on every participant's screen"
+            shareSettings={shareSettings}
+            participants={participants}
+            selfId={selfId}
+            pendingChanges={pendingChanges}
             onShare={() => onShareWindow(effectiveSlideIndex)}
             onStopShare={onStopShareWindow}
+            onUpdateSettings={onUpdateShareSettings}
+            onReviewChange={onReviewChange}
           />
           <button
             type="button"
@@ -580,7 +655,7 @@ export function SlideWorkspace({
       </div>
 
       {/* Selected Element Properties Bar */}
-      {canEdit && selectedElement && activeSlide && (
+      {effectiveCanEdit && selectedElement && activeSlide && (
         <div className="no-print border-b glass-bar px-3 py-1 flex flex-wrap items-center gap-2.5 text-xs">
           {selectedElement.type !== 'image' &&
             selectedElement.type !== 'line' &&
@@ -590,7 +665,7 @@ export function SlideWorkspace({
                   <button
                     type="button"
                     onClick={() =>
-                      updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElement.id, {
+                      updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
                         fontSize: Math.max(12, (selectedElement.fontSize ?? 18) - 2),
                       })
                     }
@@ -604,7 +679,7 @@ export function SlideWorkspace({
                   <button
                     type="button"
                     onClick={() =>
-                      updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElement.id, {
+                      updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
                         fontSize: Math.min(72, (selectedElement.fontSize ?? 18) + 2),
                       })
                     }
@@ -617,7 +692,7 @@ export function SlideWorkspace({
                 <button
                   type="button"
                   onClick={() =>
-                    updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElement.id, {
+                    updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
                       fontWeight: selectedElement.fontWeight === 'bold' ? 'normal' : 'bold',
                     })
                   }
@@ -637,7 +712,7 @@ export function SlideWorkspace({
                       type="button"
                       onClick={() =>
                         updateSlideElementInYDoc(
-                          client.slidesYdoc,
+                          activeYdoc,
                           activeSlide.id,
                           selectedElement.id,
                           { textAlign: al }
@@ -667,7 +742,7 @@ export function SlideWorkspace({
                       type="button"
                       onClick={() =>
                         updateSlideElementInYDoc(
-                          client.slidesYdoc,
+                          activeYdoc,
                           activeSlide.id,
                           selectedElement.id,
                           { color: c }
@@ -689,7 +764,7 @@ export function SlideWorkspace({
                   key={c}
                   type="button"
                   onClick={() =>
-                    updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElement.id, {
+                    updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
                       bgColor: c,
                     })
                   }
@@ -705,7 +780,7 @@ export function SlideWorkspace({
               type="button"
               onClick={() => {
                 const maxZ = activeSlide.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
-                updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElement.id, {
+                updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
                   zIndex: maxZ + 1,
                 });
               }}
@@ -717,7 +792,7 @@ export function SlideWorkspace({
               type="button"
               onClick={() => {
                 const { id: _ignore, ...rest } = selectedElement;
-                const copyId = addSlideElementInYDoc(client.slidesYdoc, activeSlide.id, {
+                const copyId = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
                   ...rest,
                   x: Math.min(SLIDE_W - rest.w, rest.x + 24),
                   y: Math.min(SLIDE_H - rest.h, rest.y + 24),
@@ -732,7 +807,7 @@ export function SlideWorkspace({
             <button
               type="button"
               onClick={() => {
-                deleteSlideElementInYDoc(client.slidesYdoc, activeSlide.id, selectedElement.id);
+                deleteSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id);
                 setSelectedElId(null);
               }}
               className="px-2 py-0.5 rounded border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 flex items-center gap-1 transition"
@@ -743,23 +818,34 @@ export function SlideWorkspace({
         </div>
       )}
 
-      {!canEdit && (
-        <div className="no-print border-b glass-bar px-4 py-1.5 flex items-center gap-2 text-xs text-slate-800">
-          <Lock className="h-3.5 w-3.5 text-slate-600" />
-          {isSlidesLocked ? 'Slide deck locked by host.' : 'Read-only access.'}
-        </div>
-      )}
+      <PendingChangesBanner
+        isSharer={isSharer}
+        canEdit={canEdit}
+        canPropose={canPropose}
+        isDrafting={Boolean(draftState)}
+        draftSummary={draftSummary}
+        onChangeDraftSummary={setDraftSummary}
+        onStartDraft={startDraft}
+        onSubmitDraft={submitDraft}
+        onDiscardDraft={discardDraft}
+        pendingChanges={pendingChanges}
+        onReviewChange={onReviewChange}
+        lockedLabel={
+          restrictedReason || (isSlidesLocked ? 'Slide deck locked by host.' : 'Read-only access.')
+        }
+        selfId={selfId}
+      />
 
       {/* Filmstrip + Canvas */}
       <div className="flex-1 flex min-h-0">
         <div className="no-print w-44 border-r glass-bar flex flex-col min-h-0">
           <div className="p-2.5 border-b border-white/30 flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-700">Slides ({slides.length})</span>
-            {canEdit && (
+            {effectiveCanEdit && (
               <button
                 type="button"
                 onClick={() => {
-                  createSlideInYDoc(client.slidesYdoc);
+                  createSlideInYDoc(activeYdoc);
                   selectSlide(slides.length);
                 }}
                 className="px-2 py-0.5 rounded glass-btn-primary text-white text-[11px] font-medium flex items-center gap-1 transition"
@@ -791,12 +877,12 @@ export function SlideWorkspace({
                       {isPresenterHere && (
                         <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" title="Live" />
                       )}
-                      {canEdit && slides.length > 1 && (
+                      {effectiveCanEdit && slides.length > 1 && (
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            deleteSlideInYDoc(client.slidesYdoc, s.id);
+                            deleteSlideInYDoc(activeYdoc, s.id);
                             if (effectiveSlideIndex >= slides.length - 1) {
                               selectSlide(Math.max(0, slides.length - 2));
                             }
@@ -862,16 +948,16 @@ export function SlideWorkspace({
                 icon={Presentation}
                 title="No slides yet"
                 description={
-                  canEdit
+                  effectiveCanEdit
                     ? 'Create your first slide or import a .pptx deck to start collaborating.'
                     : 'Waiting for the presenter to add slides.'
                 }
                 action={
-                  canEdit ? (
+                  effectiveCanEdit ? (
                     <button
                       type="button"
                       onClick={() => {
-                        createSlideInYDoc(client.slidesYdoc);
+                        createSlideInYDoc(activeYdoc);
                         selectSlide(0);
                       }}
                       className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg glass-btn-primary text-white text-xs font-medium transition"
@@ -916,11 +1002,11 @@ export function SlideWorkspace({
                         onPointerDown={(e) => startDragElement(e, el, 'move')}
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (canEdit && !laserMode) setSelectedElId(el.id);
+                          if (effectiveCanEdit && !laserMode) setSelectedElId(el.id);
                         }}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
-                          if (canEdit && el.type !== 'image' && el.type !== 'line') {
+                          if (effectiveCanEdit && el.type !== 'image' && el.type !== 'line') {
                             setSelectedElId(el.id);
                             setEditingElId(el.id);
                           }
@@ -991,7 +1077,7 @@ export function SlideWorkspace({
                                           rIdx === 0 ? 'bg-zinc-100 font-semibold' : ''
                                         }`}
                                       >
-                                        {canEdit && isEditing ? (
+                                        {effectiveCanEdit && isEditing ? (
                                           <input
                                             value={cell}
                                             onClick={(e) => e.stopPropagation()}
@@ -1005,7 +1091,7 @@ export function SlideWorkspace({
                                                   : r
                                               );
                                               updateSlideElementInYDoc(
-                                                client.slidesYdoc,
+                                                activeYdoc,
                                                 activeSlide.id,
                                                 el.id,
                                                 { rows: nextRows }
@@ -1029,7 +1115,7 @@ export function SlideWorkspace({
                             value={el.text ?? ''}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) =>
-                              updateSlideElementInYDoc(client.slidesYdoc, activeSlide.id, el.id, {
+                              updateSlideElementInYDoc(activeYdoc, activeSlide.id, el.id, {
                                 text: e.target.value,
                               })
                             }
@@ -1066,7 +1152,7 @@ export function SlideWorkspace({
                           </div>
                         )}
 
-                        {canEdit && isSelected && !isEditing && (
+                        {effectiveCanEdit && isSelected && !isEditing && (
                           <div
                             onPointerDown={(e) => startDragElement(e, el, 'resize')}
                             className="absolute -bottom-1.5 -right-1.5 h-3.5 w-3.5 rounded-full bg-blue-600 border-2 border-white cursor-nwse-resize"
@@ -1109,10 +1195,10 @@ export function SlideWorkspace({
             <div className="no-print border-t glass-bar px-3 py-1.5 flex items-center gap-2.5">
               <input
                 type="text"
-                disabled={!canEdit}
+                disabled={!effectiveCanEdit}
                 value={activeSlide.title}
                 onChange={(e) =>
-                  updateSlideMetaInYDoc(client.slidesYdoc, activeSlide.id, {
+                  updateSlideMetaInYDoc(activeYdoc, activeSlide.id, {
                     title: e.target.value,
                   })
                 }
@@ -1120,10 +1206,10 @@ export function SlideWorkspace({
               />
               <input
                 type="text"
-                disabled={!canEdit}
+                disabled={!effectiveCanEdit}
                 value={activeSlide.notes}
                 onChange={(e) =>
-                  updateSlideMetaInYDoc(client.slidesYdoc, activeSlide.id, {
+                  updateSlideMetaInYDoc(activeYdoc, activeSlide.id, {
                     notes: e.target.value,
                   })
                 }

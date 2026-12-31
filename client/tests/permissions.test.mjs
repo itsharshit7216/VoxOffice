@@ -102,4 +102,63 @@ describe('client permission helpers', () => {
     assert.equal(perms.effectiveCanSpeak(mutedRoom, { ...editor, canSpeak: false }), false);
     assert.equal(perms.effectiveCanSpeak(mutedRoom, { ...editor, role: 'CO_HOST', canSpeak: false }), true);
   });
+
+  it('enforces shared file editMode (all vs selected) and requireApproval workflow', () => {
+    const viewer = { ...editor, id: 'u-view', authUserId: 'a-view', role: 'VIEWER', canEditDoc: false, canEditSlide: false };
+    const sharer = { ...editor, id: 'u-sharer', authUserId: 'a-sharer', role: 'EDITOR' };
+
+    const sharedAll = {
+      ...baseRoom,
+      presenter: {
+        presenterId: sharer.id,
+        activeWorkspace: 'doc',
+        activeSlideIndex: 0,
+        syncVersion: 2,
+        isSharing: true,
+        shareSettings: { editMode: 'all', allowedEditorIds: [], requireApproval: false },
+      },
+    };
+    assert.equal(perms.effectiveCanEditDoc(sharedAll, viewer), true);
+    assert.equal(perms.canProposeFileChange(sharedAll, viewer, 'doc'), false);
+
+    const sharedSelected = {
+      ...sharedAll,
+      presenter: {
+        ...sharedAll.presenter,
+        shareSettings: { editMode: 'selected', allowedEditorIds: [editor.id], requireApproval: false },
+      },
+    };
+    assert.equal(perms.effectiveCanEditDoc(sharedSelected, editor), true);
+    assert.equal(perms.effectiveCanEditDoc(sharedSelected, viewer), false);
+
+    const sharedApproval = {
+      ...sharedAll,
+      presenter: {
+        ...sharedAll.presenter,
+        shareSettings: { editMode: 'selected', allowedEditorIds: [editor.id], requireApproval: true },
+      },
+    };
+    assert.equal(perms.effectiveCanEditDoc(sharedApproval, sharer), true);
+    assert.equal(perms.effectiveCanEditDoc(sharedApproval, editor), false);
+    assert.equal(perms.canProposeFileChange(sharedApproval, editor, 'doc'), true);
+    assert.equal(perms.canProposeFileChange(sharedApproval, viewer, 'doc'), false);
+    assert.equal(perms.canProposeFileChange(sharedApproval, sharer, 'doc'), false);
+
+    const sharedAutoApproved = {
+      ...sharedAll,
+      presenter: {
+        ...sharedAll.presenter,
+        shareSettings: {
+          editMode: 'all',
+          allowedEditorIds: [],
+          requireApproval: true,
+          autoApprovedEditorIds: [editor.id],
+        },
+      },
+    };
+    assert.equal(perms.effectiveCanEditDoc(sharedAutoApproved, editor), true);
+    assert.equal(perms.canProposeFileChange(sharedAutoApproved, editor, 'doc'), false);
+    assert.equal(perms.effectiveCanEditDoc(sharedAutoApproved, viewer), false);
+    assert.equal(perms.canProposeFileChange(sharedAutoApproved, viewer, 'doc'), true);
+  });
 });

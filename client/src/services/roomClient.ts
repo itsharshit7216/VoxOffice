@@ -14,10 +14,21 @@ import type {
   Role,
   RoomPolicies,
   RoomSnapshot,
+  SharedFileEditSettings,
   SlideData,
   SlideElement,
   ToastNotice,
+  WorkspaceTab,
 } from '@/types';
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 export const CH_DOC_SYNC = 0x00;
 export const CH_DOC_AWARENESS = 0x01;
@@ -354,12 +365,47 @@ export class RoomRealtimeClient {
     this.sendJson({ type: 'PRESENTER_NAV', activeWorkspace, activeSlideIndex });
   }
 
-  public sendShareFileView(activeWorkspace: 'slides' | 'doc', activeSlideIndex = 0): void {
-    this.sendJson({ type: 'SHARE_FILE_VIEW', active: true, activeWorkspace, activeSlideIndex });
+  public sendShareFileView(
+    activeWorkspace: 'slides' | 'doc',
+    activeSlideIndex = 0,
+    shareSettings?: SharedFileEditSettings
+  ): void {
+    this.sendJson({
+      type: 'SHARE_FILE_VIEW',
+      active: true,
+      activeWorkspace,
+      activeSlideIndex,
+      ...(shareSettings ? { shareSettings } : {}),
+    });
   }
 
   public sendStopFileView(): void {
     this.sendJson({ type: 'SHARE_FILE_VIEW', active: false });
+  }
+
+  public sendUpdateShareSettings(shareSettings: SharedFileEditSettings): void {
+    this.sendJson({ type: 'UPDATE_SHARE_SETTINGS', shareSettings });
+  }
+
+  public sendProposeFileChange(
+    workspace: WorkspaceTab,
+    summary: string,
+    updateBytes: Uint8Array
+  ): void {
+    this.sendJson({
+      type: 'PROPOSE_FILE_CHANGE',
+      workspace,
+      summary,
+      updateBase64: bytesToBase64(updateBytes),
+    });
+  }
+
+  public sendReviewFileChange(
+    changeId: string,
+    decision: 'approve' | 'reject',
+    alwaysAllow = false
+  ): void {
+    this.sendJson({ type: 'REVIEW_FILE_CHANGE', changeId, decision, alwaysAllow });
   }
 
   public sendLaserPointer(slideIndex: number, x: number, y: number, active: boolean): void {

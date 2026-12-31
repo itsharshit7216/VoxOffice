@@ -26,12 +26,29 @@ export interface RoomPolicies {
   scheduledEndAt?: number | null;
 }
 
+export interface SharedFileEditSettings {
+  editMode: 'all' | 'selected';
+  allowedEditorIds: string[];
+  requireApproval: boolean;
+  autoApprovedEditorIds?: string[];
+}
+
+export interface PendingFileChangeMeta {
+  id: string;
+  workspace: WorkspaceTab;
+  authorId: string;
+  authorName: string;
+  summary: string;
+  createdAt: number;
+}
+
 export interface PresenterState {
   presenterId: string;
   activeWorkspace: WorkspaceTab;
   activeSlideIndex: number;
   syncVersion: number;
   isSharing?: boolean;
+  shareSettings?: SharedFileEditSettings;
 }
 
 export interface Participant {
@@ -127,6 +144,7 @@ export interface RoomSnapshot {
   waitingRoom: WaitingUser[];
   chat: ChatMessage[];
   auditLogs: AuditEntry[];
+  pendingFileChanges?: PendingFileChangeMeta[];
 }
 
 export interface ActiveRoomListing {

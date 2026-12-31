@@ -22,7 +22,6 @@ import {
   Italic,
   List,
   ListOrdered,
-  Lock,
   Printer,
   Quote,
   Redo2,
@@ -32,9 +31,12 @@ import {
   Underline as UnderlineIcon,
   Undo2,
 } from 'lucide-react';
+import * as Y from 'yjs';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { importDocxFile } from '@/services/api';
 import type { RoomRealtimeClient } from '@/services/roomClient';
+import type { Participant, PendingFileChangeMeta, SharedFileEditSettings } from '@/types';
+import { PendingChangesBanner } from './PendingChangesBanner';
 import { ShareFileButton } from './ShareFileButton';
 
 interface WordWorkspaceProps {
@@ -42,14 +44,57 @@ interface WordWorkspaceProps {
   roomCode: string;
   token: string;
   authToken?: string;
+  selfId: string;
   selfName: string;
   selfColor: string;
   canEdit: boolean;
+  canPropose: boolean;
+  isSharer: boolean;
   isDocLocked: boolean;
+  restrictedReason?: string;
   isSharingFile?: boolean;
+  shareSettings: SharedFileEditSettings;
+  participants: Participant[];
+  pendingChanges: PendingFileChangeMeta[];
   onShareWindow: () => void;
   onStopShareWindow: () => void;
+  onUpdateShareSettings: (next: SharedFileEditSettings) => void;
+  onReviewChange: (changeId: string, decision: 'approve' | 'reject', alwaysAllow?: boolean) => void;
+  onProposeChange: (summary: string, updateBytes: Uint8Array) => void;
   onNotice: (level: 'info' | 'warning' | 'error', message: string) => void;
+}
+
+function WordDraftEditor({
+  draftYdoc,
+  onWordCount,
+}: {
+  draftYdoc: Y.Doc;
+  onWordCount: (count: number) => void;
+}) {
+  const draftEditor = useEditor(
+    {
+      extensions: [
+        StarterKit.configure({ undoRedo: false }),
+        Highlight,
+        Image.configure({ inline: false, allowBase64: true }),
+        TextAlign.configure({ types: ['heading', 'paragraph'] }),
+        TableKit.configure({ table: { resizable: true } }),
+        Collaboration.configure({ document: draftYdoc, field: 'default' }),
+      ],
+      editable: true,
+      onUpdate: ({ editor: ed }) => {
+        const txt = ed.getText().trim();
+        onWordCount(txt ? txt.split(/\s+/).length : 0);
+      },
+      onCreate: ({ editor: ed }) => {
+        const txt = ed.getText().trim();
+        onWordCount(txt ? txt.split(/\s+/).length : 0);
+      },
+    },
+    [draftYdoc]
+  );
+  if (!draftEditor) return null;
+  return <EditorContent editor={draftEditor} />;
 }
 
 export function WordWorkspace({
@@ -57,20 +102,62 @@ export function WordWorkspace({
   roomCode,
   token,
   authToken,
+  selfId,
   selfName,
   selfColor,
   canEdit,
+  canPropose,
+  isSharer,
   isDocLocked,
+  restrictedReason,
   isSharingFile = false,
+  shareSettings,
+  participants,
+  pendingChanges,
   onShareWindow,
   onStopShareWindow,
+  onUpdateShareSettings,
+  onReviewChange,
+  onProposeChange,
   onNotice,
 }: WordWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = useState(false);
   const [wordCount, setWordCount] = useState(0);
-  const [activeCoEditors, setActiveCoEditors] = useState<Array<{ name: string; color: string }>>([]);
+  const [draftState, setDraftState] = useState<{ ydoc: Y.Doc; baseVector: Uint8Array } | null>(null);
+  const [draftSummary, setDraftSummary] = useState('');
+
+  useEffect(() => {
+    return () => {
+      draftState?.ydoc.destroy();
+    };
+  }, [draftState]);
+
+  const startDraft = () => {
+    const ydoc = new Y.Doc();
+    Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(client.docYdoc));
+    const baseVector = Y.encodeStateVector(client.docYdoc);
+    setDraftSummary('');
+    setDraftState({ ydoc, baseVector });
+  };
+
+  const discardDraft = () => {
+    setDraftState(null);
+    setDraftSummary('');
+  };
+
+  const submitDraft = () => {
+    if (!draftState) return;
+    const diff = Y.encodeStateAsUpdate(draftState.ydoc, draftState.baseVector);
+    if (diff.byteLength <= 2) {
+      onNotice('warning', 'Make a change in your draft before submitting.');
+      return;
+    }
+    onProposeChange(draftSummary.trim() || 'Proposed document edit', diff);
+    setDraftState(null);
+    setDraftSummary('');
+  };
 
   const editor = useEditor(
     {
@@ -120,23 +207,6 @@ export function WordWorkspace({
     if (!editor) return;
     editor.commands.updateUser({ name: selfName, color: selfColor });
   }, [editor, selfName, selfColor]);
-
-  useEffect(() => {
-    const updateCoEditors = () => {
-      const states = Array.from(client.docAwareness.getStates().values());
-      const unique = new Map<string, { name: string; color: string }>();
-      for (const st of states) {
-        const u = st.user as { name?: string; color?: string } | undefined;
-        if (u?.name) unique.set(u.name, { name: u.name, color: u.color || '#2563eb' });
-      }
-      setActiveCoEditors(Array.from(unique.values()));
-    };
-    updateCoEditors();
-    client.docAwareness.on('change', updateCoEditors);
-    return () => {
-      client.docAwareness.off('change', updateCoEditors);
-    };
-  }, [client]);
 
   const MAX_DOCX_BYTES = 10 * 1024 * 1024;
   const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -216,7 +286,7 @@ export function WordWorkspace({
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-transparent">
       {/* Toolbar */}
-      <div className="no-print border-b glass-bar px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="no-print relative z-30 border-b glass-bar px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-0.5">
           <Btn title="Undo" onClick={() => editor.chain().focus().undo().run()}>
             <Undo2 className="h-3.5 w-3.5" />
@@ -403,8 +473,14 @@ export function WordWorkspace({
           <ShareFileButton
             isSharing={isSharingFile}
             shareTitle="Show this Word document on every participant's screen"
+            shareSettings={shareSettings}
+            participants={participants}
+            selfId={selfId}
+            pendingChanges={pendingChanges}
             onShare={onShareWindow}
             onStopShare={onStopShareWindow}
+            onUpdateSettings={onUpdateShareSettings}
+            onReviewChange={onReviewChange}
           />
           <button
             type="button"
@@ -417,34 +493,38 @@ export function WordWorkspace({
         </div>
       </div>
 
-      {!canEdit && (
-        <div className="no-print border-b glass-bar px-4 py-1.5 flex items-center gap-2 text-xs text-slate-800">
-          <Lock className="h-3.5 w-3.5 text-slate-600" />
-          {isDocLocked ? 'Word document locked by host.' : 'Read-only access.'}
-        </div>
-      )}
+      <PendingChangesBanner
+        isSharer={isSharer}
+        canEdit={canEdit}
+        canPropose={canPropose}
+        isDrafting={Boolean(draftState)}
+        draftSummary={draftSummary}
+        onChangeDraftSummary={setDraftSummary}
+        onStartDraft={startDraft}
+        onSubmitDraft={submitDraft}
+        onDiscardDraft={discardDraft}
+        pendingChanges={pendingChanges}
+        onReviewChange={onReviewChange}
+        lockedLabel={
+          restrictedReason || (isDocLocked ? 'Word document locked by host.' : 'Read-only access.')
+        }
+        selfId={selfId}
+      />
 
       {/* Paper Container */}
       <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 bg-transparent">
         <div className="print-area max-w-4xl mx-auto glass-panel rounded-2xl px-8 sm:px-14 py-10 min-h-[820px] vox-doc-editor">
-          <EditorContent editor={editor} />
+          {draftState ? (
+            <WordDraftEditor draftYdoc={draftState.ydoc} onWordCount={setWordCount} />
+          ) : (
+            <EditorContent editor={editor} />
+          )}
         </div>
       </div>
 
       {/* Footer */}
       <div className="no-print border-t glass-bar px-4 py-1.5 flex items-center justify-between text-[11px] text-slate-600">
         <span>{wordCount} words</span>
-        <div className="flex items-center gap-2">
-          {activeCoEditors.map((u) => (
-            <span
-              key={u.name}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded glass-subpanel text-slate-900 font-medium"
-            >
-              <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: u.color }} />
-              {u.name}
-            </span>
-          ))}
-        </div>
       </div>
     </div>
   );
