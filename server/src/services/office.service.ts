@@ -401,14 +401,28 @@ interface InlineMarks {
   highlight?: boolean;
 }
 
-function inlineMarksToYAttrs(marks: InlineMarks): Record<string, Record<string, never>> | undefined {
-  const attrs: Record<string, Record<string, never>> = {};
-  if (marks.bold) attrs.bold = {};
-  if (marks.italic) attrs.italic = {};
-  if (marks.underline) attrs.underline = {};
-  if (marks.strike) attrs.strike = {};
-  if (marks.code) attrs.code = {};
-  if (marks.highlight) attrs.highlight = {};
+const ALL_INLINE_MARK_KEYS = [
+  'bold',
+  'italic',
+  'underline',
+  'strike',
+  'code',
+  'highlight',
+] as const;
+
+function inlineMarksToYAttrs(
+  marks: InlineMarks,
+  previousMarks?: InlineMarks
+): Record<string, Record<string, never> | null> | undefined {
+  const attrs: Record<string, Record<string, never> | null> = {};
+  for (const key of ALL_INLINE_MARK_KEYS) {
+    if (marks[key]) {
+      attrs[key] = {};
+    } else if (previousMarks?.[key]) {
+      // Explicit null prevents Y.XmlText from inheriting the previous run's marks.
+      attrs[key] = null;
+    }
+  }
   return Object.keys(attrs).length > 0 ? attrs : undefined;
 }
 
@@ -423,15 +437,17 @@ function buildInlineYChildren(
   const inlineChildren: Array<Y.XmlText | Y.XmlElement> = [];
   const extractedImages: Y.XmlElement[] = [];
   let hasVisibleContent = false;
-  let currentTextRuns: Array<{ text: string; attrs?: Record<string, Record<string, never>> }> = [];
+  let currentTextRuns: Array<{ text: string; marks: InlineMarks }> = [];
 
   const flushTextRuns = () => {
     if (currentTextRuns.length === 0) return;
     const txt = new Y.XmlText();
     let offset = 0;
+    let prevMarks: InlineMarks | undefined;
     for (const run of currentTextRuns) {
-      txt.insert(offset, run.text, run.attrs);
+      txt.insert(offset, run.text, inlineMarksToYAttrs(run.marks, prevMarks));
       offset += run.text.length;
+      prevMarks = run.marks;
     }
     inlineChildren.push(txt);
     currentTextRuns = [];
@@ -442,7 +458,7 @@ function buildInlineYChildren(
       const cleaned = decodeHtmlEntities(item).replace(/\r\n?/g, '\n');
       if (!cleaned) return;
       if (cleaned.trim()) hasVisibleContent = true;
-      currentTextRuns.push({ text: cleaned, attrs: inlineMarksToYAttrs(activeMarks) });
+      currentTextRuns.push({ text: cleaned, marks: activeMarks });
       return;
     }
 
@@ -811,30 +827,17 @@ export async function importDocxToYDoc(
   }
 
   const fragment = ydoc.getXmlFragment('default');
-  const capturedUpdates: Uint8Array[] = [];
-  const captureListener = (update: Uint8Array, origin: unknown) => {
-    if (origin === 'docx-import') {
-      capturedUpdates.push(update);
+  ydoc.transact(() => {
+    if (fragment.length > 0) {
+      fragment.delete(0, fragment.length);
     }
-  };
-  ydoc.on('update', captureListener);
-  try {
-    ydoc.transact(() => {
-      if (fragment.length > 0) {
-        fragment.delete(0, fragment.length);
-      }
-      fragment.insert(0, nodes);
-    }, 'docx-import');
-  } finally {
-    ydoc.off('update', captureListener);
-  }
+    fragment.insert(0, nodes);
+  }, 'docx-import');
 
-  const updateBytes =
-    capturedUpdates.length === 1
-      ? capturedUpdates[0]
-      : capturedUpdates.length > 1
-        ? Y.mergeUpdates(capturedUpdates)
-        : Y.encodeStateAsUpdate(ydoc);
+  // Return a self-contained state update so clients/instances missing prior clocks
+  // (e.g. cold serverless instances, unpersisted Edge Function seeds, or reconnects)
+  // never buffer the imported document in Yjs pendingStructs.
+  const updateBytes = Y.encodeStateAsUpdate(ydoc);
 
   return { blocksCount: nodes.length, updateBytes };
 }

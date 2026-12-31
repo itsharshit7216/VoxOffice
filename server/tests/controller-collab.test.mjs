@@ -19,7 +19,9 @@ const { revertYDocToSnapshot } = await import('../dist/services/yjsRevert.servic
 const {
   effectiveCanEditDoc,
   effectiveCanEditSlides,
+  getFileController,
   isFileController,
+  releaseFileController,
 } = await import('../dist/services/room.service.js');
 
 describe('Controller-based collaboration and CRDT Undo', () => {
@@ -208,5 +210,15 @@ describe('Controller-based collaboration and CRDT Undo', () => {
     assert.equal(effectiveCanEditSlides(dualRoom, controller), false);
     assert.equal(effectiveCanEditSlides(dualRoom, otherEditor), true);
     assert.equal(effectiveCanEditDoc(dualRoom, otherEditor), false);
+
+    // Stopping share on Word releases Word's Controller so another user can become Controller,
+    // while keeping Slides' Controller untouched.
+    releaseFileController(dualRoom.presenter, 'doc');
+    assert.equal(getFileController(dualRoom.presenter, 'doc'), null);
+    assert.equal(isFileController(dualRoom, controller, 'doc'), false);
+    assert.equal(isFileController(dualRoom, otherEditor, 'doc'), false);
+    assert.equal(dualRoom.presenter.isSharing, false);
+    assert.equal(isFileController(dualRoom, otherEditor, 'slides'), true);
+    assert.equal(getFileController(dualRoom.presenter, 'slides')?.controllerId, otherEditor.id);
   });
 });

@@ -92,6 +92,7 @@ export class RoomRealtimeClient {
   private events: RoomClientEvents;
   private closedManually = false;
   private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
   private reconnectAttempt = 0;
   private lastAwarenessUserKey = '';
   private authUnsubscribe: (() => void) | null = null;
@@ -147,6 +148,7 @@ export class RoomRealtimeClient {
         ws.onopen = () => {
           this.reconnectAttempt = 0;
           this.events.onConnectionStatus?.('connected');
+          this.startKeepAlivePing();
           this.sendSyncStep1(CH_DOC_SYNC, this.docYdoc);
           this.sendSyncStep1(CH_SLIDES_SYNC, this.slidesYdoc);
 
@@ -177,6 +179,7 @@ export class RoomRealtimeClient {
         };
 
         ws.onclose = (evt) => {
+          this.stopKeepAlivePing();
           if (this.closedManually) {
             this.events.onConnectionStatus?.('closed');
             return;
@@ -396,6 +399,22 @@ export class RoomRealtimeClient {
     }
   }
 
+  private startKeepAlivePing(): void {
+    this.stopKeepAlivePing();
+    this.pingTimer = window.setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify({ type: 'PING' }));
+      }
+    }, 20_000);
+  }
+
+  private stopKeepAlivePing(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
   public sendVoiceState(isMuted: boolean, isSpeaking: boolean, audioLevel: number): void {
     this.sendJson({ type: 'VOICE_STATE', isMuted, isSpeaking, audioLevel });
   }
@@ -534,6 +553,7 @@ export class RoomRealtimeClient {
 
   public destroy(): void {
     this.closedManually = true;
+    this.stopKeepAlivePing();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

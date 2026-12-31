@@ -11,10 +11,13 @@ import {
 import { consumeWsTicket } from '../services/wsTicket.service.js';
 
 interface LivenessWebSocket extends WebSocket {
-  isAlive?: boolean;
+  missedPongs?: number;
 }
 
-const HEARTBEAT_INTERVAL_MS = 15_000;
+// Allow 3 missed 30s checks (90s total silence) and reset on ANY message or pong so
+// throttled background tabs or proxies that strip WS control pings never drop live users.
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const MAX_MISSED_PONGS = 3;
 
 export function attachWebSocketServer(server: http.Server): WebSocketServer {
   const wss = new WebSocketServer({
@@ -22,15 +25,15 @@ export function attachWebSocketServer(server: http.Server): WebSocketServer {
     maxPayload: env.MAX_WS_PAYLOAD_BYTES,
   });
 
-  // Terminate dead connections (lost Wi-Fi / closed laptop) so departed users vanish in real time.
   const heartbeat = setInterval(() => {
     for (const client of wss.clients) {
       const ws = client as LivenessWebSocket;
-      if (ws.isAlive === false) {
+      const missed = (ws.missedPongs ?? 0) + 1;
+      ws.missedPongs = missed;
+      if (missed > MAX_MISSED_PONGS) {
         ws.terminate();
         continue;
       }
-      ws.isAlive = false;
       try {
         ws.ping();
       } catch {
@@ -94,9 +97,12 @@ export function attachWebSocketServer(server: http.Server): WebSocketServer {
 
       wss.handleUpgrade(req, socket, head, (ws) => {
         const livenessWs = ws as LivenessWebSocket;
-        livenessWs.isAlive = true;
+        livenessWs.missedPongs = 0;
         livenessWs.on('pong', () => {
-          livenessWs.isAlive = true;
+          livenessWs.missedPongs = 0;
+        });
+        livenessWs.on('message', () => {
+          livenessWs.missedPongs = 0;
         });
         if (payload.waiting) {
           void handleWaitingSocketConnection(ws, payload, record.authToken);

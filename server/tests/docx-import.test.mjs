@@ -91,6 +91,90 @@ describe('DOCX import to Yjs', () => {
     assert.equal(peerDoc.getXmlFragment('default').toString(), xml);
   });
 
+  it('does not leak bold/italic marks onto trailing plain text runs', async () => {
+    const doc = new Document({
+      sections: [
+        {
+          children: [
+            new Paragraph({
+              children: [
+                new TextRun({ text: 'Bold', bold: true }),
+                new TextRun({ text: ' Plain ' }),
+                new TextRun({ text: 'Italic', italics: true }),
+                new TextRun({ text: ' End' }),
+              ],
+            }),
+          ],
+        },
+      ],
+    });
+    const buffer = await Packer.toBuffer(doc);
+    const ydoc = new Y.Doc();
+    await importDocxToYDoc(buffer, ydoc);
+
+    const p = ydoc.getXmlFragment('default').get(0);
+    const txt = p.get(0);
+    const delta = txt.toDelta();
+    assert.deepEqual(delta, [
+      { insert: 'Bold', attributes: { bold: {} } },
+      { insert: ' Plain ' },
+      { insert: 'Italic', attributes: { italic: {} } },
+      { insert: ' End' },
+    ]);
+  });
+
+  it('syncs self-contained updateBytes to fresh, lagging, and differently-seeded clients', async () => {
+    const makeDoc = (text) =>
+      Packer.toBuffer(new Document({ sections: [{ children: [new Paragraph({ text })] }] }));
+
+    const buf1 = await makeDoc('First import content');
+    const buf2 = await makeDoc('Second import content');
+
+    const instanceADoc = new Y.Doc();
+    const seedA = new Y.XmlElement('paragraph');
+    const seedATxt = new Y.XmlText();
+    seedATxt.insert(0, 'Seed A');
+    seedA.insert(0, [seedATxt]);
+    instanceADoc.getXmlFragment('default').insert(0, [seedA]);
+
+    const instanceBDoc = new Y.Doc();
+    const seedB = new Y.XmlElement('paragraph');
+    const seedBTxt = new Y.XmlText();
+    seedBTxt.insert(0, 'Seed B');
+    seedB.insert(0, [seedBTxt]);
+    instanceBDoc.getXmlFragment('default').insert(0, [seedB]);
+
+    const clientFromA = new Y.Doc();
+    Y.applyUpdate(clientFromA, Y.encodeStateAsUpdate(instanceADoc));
+    const freshClient = new Y.Doc();
+    const laggingClient = new Y.Doc();
+    Y.applyUpdate(laggingClient, Y.encodeStateAsUpdate(instanceBDoc));
+
+    // Import #1 on Instance B
+    const res1 = await importDocxToYDoc(buf1, instanceBDoc);
+    // Client that synced from differently-seeded Instance A still receives imported content (no pendingStructs)
+    Y.applyUpdate(clientFromA, res1.updateBytes, 'remote');
+    assert.equal(clientFromA.store.pendingStructs, null);
+    assert.ok(clientFromA.getXmlFragment('default').toString().includes('First import content'));
+
+    // Fresh empty client receives import #1 directly
+    Y.applyUpdate(freshClient, res1.updateBytes, 'remote');
+    assert.equal(freshClient.store.pendingStructs, null);
+    assert.equal(
+      freshClient.getXmlFragment('default').toString(),
+      instanceBDoc.getXmlFragment('default').toString()
+    );
+
+    // Import #2 on Instance B; lagging client missed import #1
+    const res2 = await importDocxToYDoc(buf2, instanceBDoc);
+    Y.applyUpdate(laggingClient, res2.updateBytes, 'remote');
+    assert.equal(laggingClient.store.pendingStructs, null);
+    assert.equal(
+      laggingClient.getXmlFragment('default').toString(),
+      instanceBDoc.getXmlFragment('default').toString()
+    );
+  });
+
   it('flattens nested tables cleanly instead of breaking table XML', async () => {
     const doc = new Document({
       sections: [

@@ -407,9 +407,15 @@ export function MeetingRoom({
         setRoom((prev) => ({ ...prev, presenter }));
         if (stoppedById && stoppedById !== initialParticipantId) {
           setStageMode('users');
-          pushNotice('info', `${stoppedBy || 'Controller'} stopped showing the file.`);
+          pushNotice(
+            'info',
+            `${stoppedBy || 'Controller'} stopped showing the file. Anyone can share and become Controller.`
+          );
         } else {
-          pushNotice('info', 'Stopped showing this file to everyone.');
+          pushNotice(
+            'info',
+            'Stopped showing this file. Anyone can now share and become Controller.'
+          );
         }
       },
       onPermissionRequested: (req) => {

@@ -167,4 +167,42 @@ describe('Participant DB merge and cross-instance presence sync', () => {
     assert.equal(rejoined.changed, true);
     assert.equal(room.participants.get('usr-guest').online, true);
   });
+
+  it('ignores stale cross-instance offline events older than current online presence', () => {
+    const guest = makeParticipant({
+      id: 'usr-guest',
+      authUserId: 'auth-guest',
+      name: 'Ram',
+      role: 'EDITOR',
+      online: false,
+    });
+    const room = {
+      ...makeRoomState([guest], []),
+      remotePresenceTs: new Map(),
+    };
+    assert.ok(REMOTE_PRESENCE_TTL_MS >= 90_000);
+
+    applyRemotePresenceEvent(
+      room,
+      { userId: 'usr-guest', online: true, ts: 20_000 },
+      20_000
+    );
+    assert.equal(room.participants.get('usr-guest').online, true);
+
+    const stale = applyRemotePresenceEvent(
+      room,
+      { userId: 'usr-guest', online: false, ts: 15_000 },
+      21_000
+    );
+    assert.equal(stale.changed, false);
+    assert.equal(room.participants.get('usr-guest').online, true);
+
+    const freshOffline = applyRemotePresenceEvent(
+      room,
+      { userId: 'usr-guest', online: false, ts: 25_000 },
+      25_000
+    );
+    assert.equal(freshOffline.changed, true);
+    assert.equal(room.participants.get('usr-guest').online, false);
+  });
 });

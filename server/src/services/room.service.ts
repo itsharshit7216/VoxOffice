@@ -105,6 +105,26 @@ export function getFileController(
   return null;
 }
 
+export function releaseFileController(
+  presenter: PresenterState,
+  workspace: WorkspaceTab
+): void {
+  const nextControllers = { ...(presenter.fileControllers ?? {}) };
+  if (!presenter.fileControllers) {
+    const legacy = getFileController(presenter, presenter.activeWorkspace);
+    if (legacy) nextControllers[presenter.activeWorkspace] = legacy;
+  }
+  delete nextControllers[workspace];
+  presenter.fileControllers = nextControllers;
+
+  if (presenter.activeWorkspace === workspace) {
+    presenter.isSharing = false;
+    delete presenter.controllerId;
+    delete presenter.controllerAuthUserId;
+    delete presenter.controllerName;
+  }
+}
+
 export function getFileShareSettings(
   presenter: PresenterState,
   workspace: WorkspaceTab
@@ -243,6 +263,8 @@ export interface RoomRuntime {
   waitingSockets: Map<string, WaitingConnection>;
   connections: Map<string, ActiveConnection>;
   remoteOnline: Map<string, number>;
+  remotePresenceTs: Map<string, number>;
+  pendingDisconnectTimers: Map<string, NodeJS.Timeout>;
   participantsSyncedAt: number;
   chat: ChatMessage[];
   auditLogs: AuditEntry[];
@@ -261,7 +283,8 @@ export interface RoomRuntime {
 }
 
 export const EMPTY_ROOM_TIMEOUT_MS = env.EMPTY_ROOM_TIMEOUT_MS;
-export const REMOTE_PRESENCE_TTL_MS = 45_000;
+export const REMOTE_PRESENCE_TTL_MS = 90_000;
+const DISCONNECT_GRACE_MS = 10_000;
 const PARTICIPANTS_SYNC_THROTTLE_MS = 1_500;
 const VALID_ROLES = new Set<Role>(['HOST', 'CO_HOST', 'PRESENTER', 'EDITOR', 'VIEWER']);
 
@@ -279,13 +302,24 @@ function pruneStaleRemoteOnline(room: RoomRuntime, now = Date.now()): void {
 }
 
 export function isParticipantOnline(
-  room: Pick<RoomRuntime, 'connections' | 'remoteOnline'>,
+  room: Pick<RoomRuntime, 'connections' | 'remoteOnline'> & {
+    pendingDisconnectTimers?: Map<string, NodeJS.Timeout>;
+  },
   userId: string,
   now = Date.now()
 ): boolean {
   if (room.connections?.has(userId)) return true;
+  if (room.pendingDisconnectTimers?.has(userId)) return true;
   const seenAt = room.remoteOnline?.get(userId);
   return typeof seenAt === 'number' && seenAt > now - REMOTE_PRESENCE_TTL_MS;
+}
+
+function clearPendingDisconnect(room: RoomRuntime, userId: string): void {
+  const existingTimer = room.pendingDisconnectTimers?.get(userId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    room.pendingDisconnectTimers.delete(userId);
+  }
 }
 
 function hasAnyConnectedParticipant(room: RoomRuntime): boolean {
@@ -386,7 +420,10 @@ export async function syncRoomParticipantsFromDb(
 }
 
 export function applyRemotePresenceEvent(
-  room: Pick<RoomRuntime, 'id' | 'participants' | 'connections' | 'remoteOnline'>,
+  room: Pick<RoomRuntime, 'id' | 'participants' | 'connections' | 'remoteOnline'> & {
+    remotePresenceTs?: Map<string, number>;
+    pendingDisconnectTimers?: Map<string, NodeJS.Timeout>;
+  },
   event: Record<string, unknown>,
   now = Date.now()
 ): { changed: boolean; needsDbSync: boolean } {
@@ -394,12 +431,18 @@ export function applyRemotePresenceEvent(
   if (!userId) return { changed: false, needsDbSync: false };
 
   const online = Boolean(event.online);
+  const eventTs =
+    typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : now;
+  const lastRemoteTs = room.remotePresenceTs?.get(userId);
   let changed = false;
   let needsDbSync = false;
 
   if (online) {
     const wasOnline = isParticipantOnline(room, userId, now);
     room.remoteOnline.set(userId, now);
+    if (room.remotePresenceTs) {
+      room.remotePresenceTs.set(userId, Math.max(lastRemoteTs ?? 0, eventTs));
+    }
     const existing = room.participants.get(userId);
     if (!existing) {
       const sanitized = sanitizeRemoteParticipant(room.id, event.participant);
@@ -416,7 +459,16 @@ export function applyRemotePresenceEvent(
     return { changed, needsDbSync };
   }
 
+  // Ignore stale offline events from an older socket on another instance.
+  if (room.connections?.has(userId)) {
+    return { changed: false, needsDbSync: false };
+  }
+  if (lastRemoteTs !== undefined && eventTs < lastRemoteTs) {
+    return { changed: false, needsDbSync: false };
+  }
+
   room.remoteOnline.delete(userId);
+  room.remotePresenceTs?.delete(userId);
   const existing = room.participants.get(userId);
   if (existing) {
     const nextOnline = isParticipantOnline(room, userId, now);
@@ -426,6 +478,8 @@ export function applyRemotePresenceEvent(
         existing.isSpeaking = false;
         existing.audioLevel = 0;
         existing.isMuted = true;
+        existing.handRaised = false;
+        existing.handRaisedAt = null;
       }
       changed = true;
     }
@@ -438,6 +492,7 @@ function publishPresenceState(room: RoomRuntime, participant: Participant, onlin
     eventType: 'PARTICIPANT_PRESENCE',
     userId: participant.id,
     online,
+    ts: Date.now(),
     ...(online ? { participant: { ...participant, online: true } } : {}),
   });
 }
@@ -471,14 +526,19 @@ function disconnectParticipant(
   expectedConn?: ActiveConnection,
   options?: { explicitLeave?: boolean }
 ): void {
+  clearPendingDisconnect(room, userId);
   const activeConn = room.connections.get(userId);
-  if (expectedConn && activeConn !== expectedConn) return;
-  if (!expectedConn && !activeConn && !options?.explicitLeave) return;
+  if (expectedConn && activeConn && activeConn !== expectedConn) return;
+  if (activeConn && !options?.explicitLeave && expectedConn && activeConn !== expectedConn) return;
+  if (room.connections.has(userId) && !options?.explicitLeave) return;
 
   const conn = activeConn ?? expectedConn;
   const current = markParticipantOffline(room, userId, {
     clearRemote: Boolean(options?.explicitLeave),
   });
+  if (options?.explicitLeave) {
+    room.remotePresenceTs?.delete(userId);
+  }
   if (conn && conn.docAwarenessIds.size > 0) {
     awarenessProtocol.removeAwarenessStates(
       room.docAwareness,
@@ -963,9 +1023,13 @@ function wireRoomYDocs(room: RoomRuntime): void {
       bumpCommitVersion(room, 'doc');
     }
     scheduleRoomSave(room);
+    const payloadUpdate =
+      origin === 'docx-import' || origin === 'redis-sync'
+        ? Y.encodeStateAsUpdate(room.docYdoc)
+        : update;
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, CH_DOC_SYNC);
-    syncProtocol.writeUpdate(enc, update);
+    syncProtocol.writeUpdate(enc, payloadUpdate);
     const msg = encoding.toUint8Array(enc);
     for (const [uid, conn] of room.connections.entries()) {
       if (origin !== uid && conn.ws.readyState === 1) {
@@ -1090,8 +1154,40 @@ export async function getOrLoadRoomById(
     if (snapshot.slidesState.byteLength > 0)
       Y.applyUpdate(slidesYdoc, snapshot.slidesState, 'db-load');
   } else {
-    // Rooms created via Edge Function start with empty Yjs blobs; seed deterministically on first load
-    seedBlankWorkspace(docYdoc, slidesYdoc, row.title);
+    // Rooms created via Edge Function start with empty Yjs blobs.
+    // Serialize and persist initial seed so every instance shares the exact same Yjs clientID/clocks.
+    let seedLock = await acquireDistributedLock(`seed:${row.id}`, 10_000);
+    if (!seedLock) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      seedLock = await acquireDistributedLock(`seed:${row.id}`, 10_000);
+    }
+    try {
+      const rechecked =
+        seedLock && seedLock.startsWith('local-')
+          ? null
+          : await loadYjsSnapshot(client, row.id);
+      if (
+        rechecked &&
+        (rechecked.docState.byteLength > 0 || rechecked.slidesState.byteLength > 0)
+      ) {
+        if (rechecked.docState.byteLength > 0)
+          Y.applyUpdate(docYdoc, rechecked.docState, 'db-load');
+        if (rechecked.slidesState.byteLength > 0)
+          Y.applyUpdate(slidesYdoc, rechecked.slidesState, 'db-load');
+      } else {
+        seedBlankWorkspace(docYdoc, slidesYdoc, row.title);
+        if (seedLock) {
+          await saveYjsSnapshot(
+            supabaseAdmin ?? client,
+            row.id,
+            Y.encodeStateAsUpdate(docYdoc),
+            Y.encodeStateAsUpdate(slidesYdoc)
+          );
+        }
+      }
+    } finally {
+      if (seedLock) await releaseDistributedLock(`seed:${row.id}`, seedLock);
+    }
   }
 
   const participants = new Map<string, Participant>();
@@ -1117,6 +1213,8 @@ export async function getOrLoadRoomById(
     waitingSockets: new Map(),
     connections: new Map(),
     remoteOnline: new Map(),
+    remotePresenceTs: new Map(),
+    pendingDisconnectTimers: new Map(),
     participantsSyncedAt: Date.now(),
     chat,
     auditLogs,
@@ -1810,6 +1908,7 @@ export async function handleActiveSocketConnection(
   if (oldConn && oldConn.ws !== ws) {
     oldConn.ws.close(4000, 'Reconnected');
   }
+  clearPendingDisconnect(room, participant.id);
 
   const conn: ActiveConnection = {
     ws,
@@ -1974,7 +2073,18 @@ export async function handleActiveSocketConnection(
   });
 
   ws.on('close', () => {
-    disconnectParticipant(room, participant.id, conn);
+    const activeConn = room.connections.get(participant.id);
+    if (activeConn !== conn) return;
+    room.connections.delete(participant.id);
+    // Keep participant visible during a brief grace window so transient reconnects never remove them.
+    clearPendingDisconnect(room, participant.id);
+    const timer = setTimeout(() => {
+      room.pendingDisconnectTimers.delete(participant.id);
+      if (room.connections.has(participant.id)) return;
+      disconnectParticipant(room, participant.id, conn);
+    }, DISCONNECT_GRACE_MS);
+    timer.unref?.();
+    room.pendingDisconnectTimers.set(participant.id, timer);
   });
 }
 
@@ -2001,6 +2111,11 @@ async function handleJsonClientMessage(
     }
     room.lastMemberToken = tok;
     room.memberTokens.set(actor.id, tok);
+    return;
+  }
+
+  if (type === 'PING') {
+    sendJson(ws, { type: 'PONG', ts: Date.now() });
     return;
   }
 
@@ -2120,9 +2235,7 @@ async function handleJsonClientMessage(
         isFileController(room, actor, stopWorkspace) || isHostOrCoHost(actor.role);
       if (!canStop) return;
 
-      if (room.presenter.activeWorkspace === stopWorkspace) {
-        room.presenter.isSharing = false;
-      }
+      releaseFileController(room.presenter, stopWorkspace);
       room.presenter.syncVersion += 1;
       for (const [cid, pending] of Array.from(room.pendingFileChanges.entries())) {
         if (pending.workspace !== stopWorkspace) continue;
@@ -2155,7 +2268,9 @@ async function handleJsonClientMessage(
         room,
         actor.name,
         'STOPPED_FILE_VIEW',
-        stopWorkspace === 'doc' ? 'Word document' : 'Slides',
+        stopWorkspace === 'doc'
+          ? 'Word document (controller released)'
+          : 'Slides (controller released)',
         actor.authUserId,
         sb ?? undefined
       );
