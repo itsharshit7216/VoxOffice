@@ -195,7 +195,7 @@ export class VoiceEngine {
       }
     }
 
-    // Set up pure Web Audio API volume analyzer (Zero ML)
+    // Set up Web Audio API volume analyzer
     try {
       const ctx = this.ensureAudioCtx();
       const source = ctx.createMediaStreamSource(stream);

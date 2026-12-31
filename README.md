@@ -1,72 +1,96 @@
 # VoxOffice (VoxBoard)
 
-**VoxOffice** is a low-bandwidth, voice-first collaborative meeting workspace built with a **Mirror Liquid Glass** UI, **Controller-based real-time collaboration**, a persistent **Meeting Files** library, and full tabbed **Word (`.docx`)** and **PowerPoint (`.pptx`)** editors. Zero ML/AI — 100% deterministic TypeScript engineering.
+**VoxOffice** is a full-stack, **real-time collaborative meeting workspace** combining low-latency **WebRTC audio and video conferencing**, **screen sharing**, **CRDT-based collaborative editing**, a persistent **Meeting Files** library, and full tabbed **Word (`.docx`)** and **PowerPoint (`.pptx`)** editors. Engineered end-to-end with **TypeScript**, **React**, **Node.js**, **Express**, **WebSockets**, **Yjs**, **PostgreSQL (Supabase)**, **Deno Edge Functions**, and **Redis** for horizontal scalability and security.
+
+---
+
+## Tech Stack & Core Competencies
+
+| Domain | Technologies & Concepts |
+| --- | --- |
+| **Languages** | TypeScript 5, JavaScript (ES Modules), SQL (PostgreSQL), HTML5, CSS3 |
+| **Frontend** | React 18, Vite 6, Tailwind CSS, React Router v7, TipTap / ProseMirror, Lucide React, Responsive Design, Error Boundaries, Picture-in-Picture (PiP), Accessibility, Keyboard Shortcuts |
+| **Real-Time & Media** | WebRTC (Mesh Audio & Video, Screen Sharing, STUN/ICE Signaling), Web Audio API, Web Speech API, WebSockets (`ws`), Yjs CRDT (`y-protocols`, `lib0`), Real-Time Presence & Awareness, Conflict Resolution |
+| **Backend & Distributed Systems** | Node.js (>=20), Express.js, RESTful APIs, Supabase Edge Functions (Deno), Redis (`ioredis`, Pub/Sub Event Bus, Distributed Locks, Lua Rate Limiting, Caching), Graceful In-Memory Fallbacks |
+| **Database & Cloud Storage** | PostgreSQL (Supabase), Row-Level Security (RLS), Relational Schema Design & Migrations, Supabase Auth, Supabase Realtime (Postgres Changes), Object Storage, Signed URLs, Audit Logging |
+| **Document Engineering** | OOXML (`.docx` & `.pptx`), `mammoth`, `docx`, `pptxgenjs`, `JSZip`, `fast-xml-parser`, Multer, Bidirectional Import/Export & Layout Preservation |
+| **Application Security** | JWT (HS256), Role-Based Access Control (RBAC), Per-File Controller Permissions, Single-Use WebSocket Tickets, CORS Allowlist, HTTP Security Headers, Secret Scanning, Zip-Bomb & Path Traversal Guards, Input Validation |
+| **DevOps, Testing & CI/CD** | Git, GitHub Actions CI/CD, Automated Unit & Integration Testing (`node --test`), Pre-Commit Git Hooks, Type Checking (`tsc`), Docker, Vercel, Render |
+
+---
+
+## Architecture Highlights
+
+- **Full-Stack Event-Driven Design**: React SPA frontend communicates over authenticated HTTPS REST endpoints, Supabase Edge Functions, and a persistent Node.js WebSocket server (`/ws`) with single-use ticket upgrades.
+- **Glare-Free Bidirectional WebRTC Video & Audio**: Separate outgoing (`sendPeers`, `role: 'tx'`) and incoming (`recvPeers`, `role: 'rx'`) `RTCPeerConnection` maps isolate camera streaming from mesh voice (`VoiceEngine`) and screen sharing (`ScreenShareManager`), preventing SDP negotiation collisions and keeping remote videos active when toggling or switching local cameras.
+- **Conflict-Free Collaborative Editing (CRDT)**: Yjs document synchronization (`docYdoc`, `slidesYdoc`) merges concurrent edits cleanly across connected clients and stores snapshots so file Controllers can execute deterministic cross-client **Undo** operations.
+- **Multi-Instance Horizontal Scaling**: Optional Redis Pub/Sub relays room events, voice/camera presence updates (`PARTICIPANT_VOICE`, `PARTICIPANT_CAMERA`), and binary CRDT deltas (`DOC_YJS_UPDATE`, `SLIDES_YJS_UPDATE`) across Node.js server replicas with automatic in-memory fallback.
+- **Least-Privilege Data Access**: PostgreSQL Row-Level Security policies, server-side authorization checks, isolated per-tab auth sessions, and snapshot redaction ensure invite links, waiting room admissions, emails, and audit logs remain restricted to authorized hosts.
 
 ---
 
 ## Key Features
 
-### Voice & Live Meeting Experience
-- **Pre-join audio & device check** with editable display name, host-only meeting title/invite controls, and microphone/headphone verification.
-- **Live meeting stage** with `Auto`, `Tiled`, `Spotlight`, and `Sidebar` layouts, WebRTC mesh audio, Priority Host Audio Ducking, push-to-talk (`Space`), mute (`M`), hand raise (`H`), screen sharing, emoji reactions, live speech captions & translation, and Picture-in-Picture mini-window.
-- **Clean meeting chrome**: Sidebar and navbar automatically hide when a meeting starts; minimal **LoaderOne** loading states and shared empty states appear across views; a **Rejoin** toast appears after leaving a call.
-- **Real-time presence & resilience**: Accurate online/offline tracking (`LEAVE_MEETING`, heartbeat + disconnect grace window, stale remote-presence pruning), per-tab isolated Supabase auth sessions (so multiple accounts can run in separate browser tabs), exponential backoff reconnects, and React `ErrorBoundary` recovery around the meeting room and editors.
+### Voice, Video & Real-Time Conferencing
+- **Pre-join audio, video & device check**: Mirrored live camera preview, microphone/camera/audio toggle pills, input/output/camera device selectors, editable display name, and host-only meeting title/invite controls.
+- **Adaptive live meeting stage**: `Auto`, `Tiled`, `Spotlight`, and `Sidebar` layouts; WebRTC mesh audio with Priority Host Audio Ducking; live camera video feeds (mirrored for self, avatar fallback when off, `640×360 @ 24fps` ideal); push-to-talk (`Space`); mute (`M`); camera toggle (`V`); hand raise (`H`); screen sharing; emoji reactions; live speech captions & translation; and Picture-in-Picture mini-window with live video.
+- **Workspace video continuity**: Compact floating camera strip during Word, PPT, and Screen Share collaboration (up to 4 active tiles, auto-shifting beside the right drawer), `Start video` / `Stop video` beside Unmute/Mute in the bottom bar, live camera status badges in Participants, camera device selector & `"Join meetings with camera off by default"` in Settings, and camera status/`V` shortcut in Troubleshooting.
+- **Focused meeting UI & resilience**: Auto-hidden navigation chrome during calls, **LoaderOne** loading states, shared empty states, **Rejoin** toast notifications, real-time presence tracking (`LEAVE_MEETING`, heartbeats, disconnect grace window, stale remote-presence pruning, automatic camera-off reset on disconnect), exponential backoff reconnects, and React `ErrorBoundary` recovery.
 
-### Shared Meeting Files Library (`Files`)
-- **Persistent per-meeting library** backed by Supabase `public.meeting_files` (with RLS) and accessible from the **Files** button in the meeting bottom bar and inside both editors.
-- **Every created or imported file is saved automatically** (Word & PPT), preserving the previous active file so no work is lost.
-- **Everyone in the meeting can see and open all meeting files**, filtered by `All`, `Word`, or `PPT`, with owner/Controller badges, access status (`You control`, `Approval needed`, `Direct edit`, `View only`), pending approval counts, inline rename, and safe deletion (owner/host only when more than one file of that type remains).
-- **Automatic creator ownership**: Whoever creates or imports a file becomes its **Controller** with `requireApproval: true` by default.
+### Persistent Meeting Files Library (`Files`)
+- **Database-backed file management**: Persisted in Supabase `public.meeting_files` with RLS and accessible from both the meeting bottom bar and editor ribbons.
+- **Non-destructive autosave**: Creating or importing a Word/PPT file saves the previous active file automatically so no work is lost.
+- **Shared visibility & lifecycle controls**: Filter by `All`, `Word`, or `PPT` with owner/Controller badges, access indicators (`You control`, `Approval needed`, `Direct edit`, `View only`), pending approval counts, inline rename, and safe deletion (owner/host only when multiple files of that type remain).
+- **Automatic ownership**: File creators and importers become the **Controller** with `requireApproval: true` by default.
 
-### Controller-Based Real-Time Collaboration
-- **Per-file Controller isolation**: Word and Slides each track their own single Controller (by participant ID and persistent `authUserId`). Clicking **Share window** makes you the Controller and syncs everyone to that file; clicking **Stop showing** releases control so another participant can take over.
-- **Direct Controller sync & participant local drafts**: Edits by the Controller sync live to every participant. When approval is required, other participants work in a private local draft and click **Request Permission** to submit changes for review.
-- **Flexible per-user approval controls**: Inside the **Showing to all** menu, the Controller chooses **All users** vs **Selected users** and sets radio-button commit rules per participant (**No approval needed** vs **Ask every time**).
-- **CRDT Merge & Undo**: Approved changes merge cleanly into the live Yjs document (or directly into the stored file if another file is active) and record a snapshot so the Controller can **Undo** the latest committed change across all connected screens.
-- **Host-only privacy**: Host controls, **Add others**, invite links, waiting room admissions, and audit logs are hidden from non-hosts.
+### Role-Based Access Control & Controller Collaboration
+- **Per-file single-Controller isolation**: Word and Slides independently track their active Controller (by participant ID and persistent `authUserId`). Clicking **Share window** grants Controller ownership and synchronizes viewers to that file; clicking **Stop showing** releases control so another participant can take over.
+- **Approval workflow & local drafting**: Controller edits sync immediately to all peers. When approval is required, non-controller participants edit in an isolated local draft and submit changes via **Request Permission**.
+- **Granular commit policies**: Inside the **Showing to all** popover, Controllers toggle **All users** vs **Selected users** and set per-user radio-button rules (**No approval needed** vs **Ask every time**).
+- **CRDT merge & revert**: Approved edits merge cleanly into the live Yjs document (or stored file bytes if inactive) and capture rollback snapshots for Controller **Undo**.
+- **Host-only privacy & moderation**: Host controls, **Add others**, invite links, waiting room admissions, and audit logs are hidden from non-host participants.
 
 ### Tabbed Word Ribbon (`WordWorkspace`)
-- **File**: Open meeting files, import `.docx`, Print / Save PDF, live word/character/paragraph/read-time stats.
+- **File**: Open meeting files, import `.docx`, Print / Save PDF, live word/character/paragraph/read-time statistics.
 - **Home**: Undo/Redo, Cut/Copy/Paste, **Format Painter**, font family & size (`8pt`–`48pt`, `A+`/`A-`), Bold/Italic/Underline/Strikethrough, **Subscript**, **Superscript**, inline Code, text color & multi-color highlights, Change Case (`AA`/`aa`/`Aa`), Clear Formatting, bullet & numbered lists, Indent/Outdent, alignment (Left/Center/Right/Justify), line spacing (`1.0×`–`2.0×`), quick styles (`Normal`, `H1`, `H2`, `H3`, `Quote`), and inline **Find & Replace**.
-- **Insert**: Page Break (with print break styling), horizontal line, Table size picker + contextual tools (add/delete rows & columns, merge, split, toggle header row, cell shading, delete table), Image upload (`<= 2 MB`), Hyperlink, Code Block, Date & Time, and Symbol picker (`Ω`).
+- **Insert**: Page Break (with print styling), horizontal rule, Table size picker + contextual controls (add/delete rows & columns, merge, split, header row toggle, cell shading, delete table), Image upload (`<= 2 MB`), Hyperlink, Code Block, Date & Time, and Symbol picker (`Ω`).
 - **Layout**: Page width (`narrow`, `standard`, `wide`, `full`), margins (`compact`, `normal`, `wide`), columns (`1`–`3`), Portrait / Landscape.
-- **Design**: Paper themes (`Classic`, `Warm`, `Soft Slate`), page border (`none`, `thin`, `accent`), default document font.
-- **Review**: Spell check toggle, inline review note insertion (`[Note: ...]`), live stats, and approval status.
+- **Design**: Paper themes (`Classic`, `Warm`, `Soft Slate`), page borders (`none`, `thin`, `accent`), default document font.
+- **Review**: Spell check toggle, inline review notes (`[Note: ...]`), live stats, and approval status.
 - **View**: Zoom (`75%`–`150%`), Ruler toggle, Print Layout.
 
 ### Tabbed PowerPoint Ribbon & Slide Show (`SlideWorkspace`)
 - **File**: Open meeting files, import `.pptx`, Print / PDF, slide & object counts.
-- **Home**: New Slide layouts (`Title`, `Title + Content`, `Two Columns`, `Section Header`, `Blank`), Duplicate/Move/Delete Slide, font family/size/bold/italic/underline/color, alignment, vertical alignment, bullet toggle, fill/border colors, rotate (`±15°`), Bring to Front / Send to Back, Duplicate/Delete Element.
+- **Home**: New Slide layouts (`Title`, `Title + Content`, `Two Columns`, `Section Header`, `Blank`), Duplicate/Move/Delete Slide, typography & color controls, horizontal/vertical alignment, bullet toggle, fill/border colors, rotate (`±15°`), z-order (Bring to Front / Send to Back), Duplicate/Delete Element.
 - **Insert**: Heading, Text Box, Date & Time, Slide Number, shapes (`Rect`, `Callout`, `Circle`, `Line`), Image upload, Table size picker + contextual `+Row`/`-Row`/`+Col`/`-Col`, Symbol picker (`Ω`).
 - **Design**: Built-in themes (White, Slate, Cream, Sky, Emerald, Midnight, Deep Indigo), custom background color, **Apply to All Slides**, **Number All Slides**.
 - **Transitions**: Per-slide `none`, `fade`, `slide`, and `zoom` transitions (Yjs-synced), Preview, and Apply to All.
-- **Slide Show**: Fullscreen presentation overlay (**From Beginning** or **From Current Slide**) with slide transitions, click-to-advance, and `Arrow`/`Space`/`Esc` controls.
+- **Slide Show**: Fullscreen presentation mode (**From Beginning** / **From Current Slide**) with transitions, click-to-advance, and `Arrow`/`Space`/`Esc` navigation.
 - **Review**: Laser pointer toggle, Speaker Notes toggle, and Controller/pending status.
-- **View**: Zoom (`Fit`, `75%`, `100%`, `125%` with zoom-aware drag/resize and laser coords), Grid overlay, Filmstrip toggle, Notes toggle.
+- **View**: Zoom (`Fit`, `75%`, `100%`, `125%` with zoom-aware drag/resize and laser coordinates), Grid overlay, Filmstrip toggle, Notes toggle.
 
 ### Faithful `.docx` & `.pptx` Import / Export
-- **Word (`.docx`)**: Parses OOXML (`word/styles.xml` + `word/document.xml`) alongside `mammoth` to preserve underlines, highlights, strikethrough, alignment (`w:jc`), explicit run color/size/font, `colspan`/`rowspan`, shading, vertical alignment, borderless tables, and proportional column widths scaled to fit the page (`<= 760px`) with auto-compaction for wide tables. Smart header detection keeps body rows as normal `tableCell`s even when Word/Google Docs mark every row with `<w:tblHeader/>`.
-- **PowerPoint (`.pptx`)**: Uniform aspect-preserving centering into `1280×720` (no 4:3 stretching or clipping), recursive `p:grpSp` group transforms, `slideLayout`/`slideMaster` background & placeholder inheritance, `theme1.xml` color transforms (`lumMod`/`lumOff`/`tint`/`shade`) and fonts, per-element mixed-bold accuracy, `normAutofit` font scaling, explicit `a:ln` borders, `p:cxnSp` connectors, table column widths & cell styles, and dynamic thumbnail scaling.
-- **Cross-instance sync**: Imports return self-contained Yjs state updates (`docUpdateBase64` / `slidesUpdateBase64`), apply immediately on the uploader's client, and relay via Redis (`DOC_YJS_UPDATE` / `SLIDES_YJS_UPDATE`).
+- **Word (`.docx`)**: Combines OOXML (`word/styles.xml`, `word/document.xml`) parsing with `mammoth` to preserve underlines, highlights, strikethrough, alignment (`w:jc`), explicit run color/size/font, `colspan`/`rowspan`, shading, vertical alignment, borderless tables, and proportional column widths (`<= 760px`) with auto-compaction for wide tables. Smart header detection prevents body rows from being promoted to `tableHeader` when every row includes `<w:tblHeader/>`.
+- **PowerPoint (`.pptx`)**: Uniform aspect-preserving centering into `1280×720` (no 4:3 stretching or clipping), recursive `p:grpSp` group transforms, `slideLayout`/`slideMaster` inheritance, `theme1.xml` color transforms (`lumMod`/`lumOff`/`tint`/`shade`) and fonts, per-element mixed-bold fidelity, `normAutofit` scaling, explicit `a:ln` borders, `p:cxnSp` connectors, table column widths & cell styles, and dynamic thumbnail scaling.
+- **Cross-instance sync**: Imports produce self-contained Yjs state updates (`docUpdateBase64` / `slidesUpdateBase64`), apply immediately on the uploader's client, and broadcast across instances via Redis.
 
 ---
 
-## Security & Architecture
+## Security & Hardening
 
-- **Server-side authority via Supabase Edge Functions (`supabase/functions/`)**:
-  - `voxboard-profile` — profile reads and audio preference updates.
+- **Serverless Authorization (`supabase/functions/`)**:
+  - `voxboard-profile` — authenticated profile retrieval and audio preference updates.
   - `voxboard-workspace` — workspace files, meeting history, contacts, host presets, and speech translation.
   - `voxboard-rooms` — room listing, creation, passcode verification, joining, session validation, and signed export URLs.
-- **Hardened Postgres & RLS**: Row-Level Security enabled on all `public.*` tables (`profiles`, `rooms`, `participants`, `room_documents`, `meeting_files`, `chat_messages`, `audit_logs`, `host_presets`), private secrets/tickets/rate-limits schema (`private.*`), and host-protected governance triggers.
-- **Node Realtime Server (`server/`)**: Express + `ws` + Yjs handling WebRTC signaling, collaborative CRDT sync, multi-file management, `.docx`/`.pptx` import/export, strict CORS allowlist, security headers, single-use 60-second opaque WebSocket tickets (`POST /api/rooms/ws-ticket`), and header-only auth.
-- **Redis Scaling & Fallbacks**: Optional `ioredis` Pub/Sub cross-instance event sync, Lua distributed rate limiting, distributed room locks, and caching — automatically falling back to in-memory mode when Redis env vars are omitted.
-- **Upload & Archive Guards**: ZIP signature validation, CRC/entry-count/uncompressed-size zip-bomb checks, path traversal rejection, SVG rejection, `10 MB` doc limit, `2 MB` inline image limit, `1 MB` JSON limit, and `512 KB` pending-change / WS frame guards.
+- **PostgreSQL & RLS**: Row-Level Security enabled across all `public.*` tables (`profiles`, `rooms`, `participants`, `room_documents`, `meeting_files`, `chat_messages`, `audit_logs`, `host_presets`), isolated `private.*` schema for secrets/tickets/rate limits, and governance triggers.
+- **API & WebSocket Security (`server/`)**: Strict CORS origin allowlist, header-only authentication, single-use 60-second opaque WebSocket tickets (`POST /api/rooms/ws-ticket`), distributed rate limiting, and hardened HTTP headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, and `Permissions-Policy: camera=(self), geolocation=(), payment=()`.
+- **Upload & Input Validation**: ZIP magic-byte checks, CRC/entry-count/uncompressed-size zip-bomb mitigation, path traversal blocking, SVG rejection, `10 MB` document limit, `2 MB` inline image limit, `1 MB` JSON body limit, and `512 KB` WebSocket frame / pending-change limits.
 
 ---
 
 ## Environment Setup
 
-Copy the template and fill in your credentials in a root `.env` file (never commit `.env`):
+Copy the template into a root `.env` file (never commit secrets):
 
 ```bash
 cp .env.example .env
@@ -75,7 +99,7 @@ cp .env.example .env
 Required variables:
 - `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`
 - `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`
-- `VOXBOARD_SECRET` (strong random secret, min 32 chars)
+- `VOXBOARD_SECRET` (cryptographically strong random secret, min 32 characters)
 - Optional: `REDIS_URL` (or `REDIS_HOST` / `REDIS_PASSWORD` / `REDIS_TLS=true`)
 
 ---
@@ -88,8 +112,8 @@ npm run install:all
 npm run dev
 ```
 
-- Frontend (Vite): `http://localhost:5173`
-- Backend API & WebSocket: `http://localhost:4000`
+- Frontend (Vite dev server): `http://localhost:5173`
+- Backend API & WebSocket server: `http://localhost:4000`
 
 Production build & start:
 
@@ -104,15 +128,15 @@ npm start
 
 | Script | Description |
 | --- | --- |
-| `npm run typecheck` | Type-check `client` and `server` TypeScript projects |
-| `npm run test:client` | Run client permission & UI component tests |
-| `npm run test:server` | Run server security, CORS, WS ticket, controller/undo, presence, meeting-files, `.docx` & `.pptx` tests |
-| `npm run test:build` | Run build verification tests |
-| `npm run scan:secrets` | Scan repository files for leaked secrets |
-| `npm run verify` | Run secret scan + fast builds + all tests (`34+` tests across client/server suites) |
+| `npm run typecheck` | Run TypeScript static type checks for `client` and `server` |
+| `npm run test:client` | Run client RBAC/permission and UI component unit tests |
+| `npm run test:server` | Run server security, CORS, WebSocket ticket, Controller/Undo, presence, meeting-files, `.docx` & `.pptx` tests |
+| `npm run test:build` | Run production build sanity tests |
+| `npm run scan:secrets` | Scan repository files for leaked credentials or API keys |
+| `npm run verify` | Run secret scan + fast builds + full test suite (`34` automated tests) |
 
-- **Local Git Hook (`.githooks/pre-commit`)**: Enabled automatically via `npm run prepare`. Scans staged files for secrets and conditionally typechecks/builds/tests only the workspace (`client/` or `server/`) that changed so commits stay fast while blocking broken builds.
-- **GitHub Actions (`.github/workflows/ci.yml`)**: Runs `npm run verify` on pushes/PRs to `main` and `develop` (Node 22), and conditionally runs `deno check` + `deno test` when `supabase/functions/` changes.
+- **Git Pre-Commit Hook (`.githooks/pre-commit`)**: Installed via `npm run prepare`. Scans staged files for secrets and conditionally typechecks, builds, and tests only modified workspaces (`client/` or `server/`) to keep commits fast while preventing regressions.
+- **GitHub Actions (`.github/workflows/ci.yml`)**: Runs `npm run verify` on pushes and pull requests to `main` and `develop` (Node 22), and conditionally runs `deno check` + `deno test` when `supabase/functions/` changes.
 
 ---
 
@@ -120,9 +144,9 @@ npm start
 
 ```text
 voxboard/
-├── .githooks/pre-commit             # Fast secret scan + targeted build/test hook
-├── .github/workflows/ci.yml         # CI verification workflow
-├── client/                          # React + TypeScript + Vite + Tailwind
+├── .githooks/pre-commit             # Secret scanning + targeted build/test hook
+├── .github/workflows/ci.yml         # Continuous Integration pipeline
+├── client/                          # React 18 + TypeScript + Vite + Tailwind CSS
 │   ├── src/
 │   │   ├── pages/                   # Auth, Home, History, System, PreJoin, Architecture
 │   │   ├── components/
@@ -132,24 +156,24 @@ voxboard/
 │   │   │   │                        # SlideWorkspace, SlideRibbon, ShareFileButton,
 │   │   │   │                        # PendingChangesBanner, UsersStageGrid, Chat/Host/People panels
 │   │   │   └── ui/                  # LoaderOne, EmptyState, ErrorBoundary, sidebar primitives
-│   │   ├── services/                # Edge/REST API client, Supabase, RoomRealtimeClient, Voice, ScreenShare
-│   │   ├── lib/                     # Shared permissions helpers
+│   │   ├── services/                # Edge/REST API client, Supabase, RoomRealtimeClient, Voice, Camera, ScreenShare
+│   │   ├── lib/                     # Shared RBAC & permission helpers
 │   │   └── types/
 │   └── tests/                       # Client permission & UI tests
 ├── server/                          # Node.js + Express + ws + Yjs + Supabase + Redis
 │   ├── src/
-│   │   ├── config/                  # Env, Supabase, Redis Pub/Sub
-│   │   ├── middleware/              # Auth & distributed rate limiting
-│   │   ├── repositories/            # Supabase Postgres & Storage repository (incl. meeting_files)
+│   │   ├── config/                  # Environment, Supabase client, Redis Pub/Sub
+│   │   ├── middleware/              # Authentication & distributed rate limiting
+│   │   ├── repositories/            # Supabase PostgreSQL & Storage repository (incl. meeting_files)
 │   │   ├── routes/                  # Health, Auth, Rooms, Import/Export, Workspace
 │   │   ├── services/                # room, office (.docx/.pptx), templates, yjsRevert, wsTicket, redisCache
 │   │   └── ws/                      # WebSocket upgrade handler
 │   └── tests/                       # Security, collaboration, presence, files, docx & pptx tests
 ├── supabase/
 │   ├── functions/                   # Deno Edge Functions (profile, workspace, rooms) + shared helpers & tests
-│   └── README.md                    # Security migration notes
-├── scripts/secret-scan.mjs          # Pre-commit & CI secret scanner
-├── tests/build.test.mjs             # Build sanity checks
+│   └── README.md                    # Database & Edge Function security notes
+├── scripts/secret-scan.mjs          # Automated secret scanner for hooks & CI
+├── tests/build.test.mjs             # Build verification tests
 ├── Dockerfile
 ├── render.yaml
 └── vercel.json
@@ -159,6 +183,6 @@ voxboard/
 
 ## Deployment
 
-- **Frontend (Vercel)**: Deploys `client/` automatically from `main` using [`vercel.json`](vercel.json).
-- **Realtime Server (Render / Railway / Fly.io / Docker)**: Deploy `server/` as a persistent Node container using [`render.yaml`](render.yaml) or [`Dockerfile`](Dockerfile) so WebSockets (`/ws`), Yjs collaboration, and `.docx`/`.pptx` import/export run without serverless limits. Redeploy the backend whenever `server/` changes.
-- **Supabase**: Host database migrations (including `public.meeting_files` RLS) and deploy Edge Functions from `supabase/functions/`.
+- **Frontend (Vercel)**: Automatically builds and deploys `client/` from `main` via [`vercel.json`](vercel.json).
+- **Realtime Server (Render / Railway / Fly.io / Docker)**: Deploy `server/` as a persistent Node.js container using [`render.yaml`](render.yaml) or [`Dockerfile`](Dockerfile) so WebSockets (`/ws`), Yjs CRDT collaboration, WebRTC signaling, and `.docx`/`.pptx` import/export run without serverless timeouts. Redeploy `server/` whenever backend files change.
+- **Supabase**: Manage PostgreSQL migrations (including `public.meeting_files` RLS) and deploy Deno Edge Functions from `supabase/functions/`.
