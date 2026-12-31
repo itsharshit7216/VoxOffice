@@ -92,6 +92,8 @@ export class RoomRealtimeClient {
   private events: RoomClientEvents;
   private closedManually = false;
   private reconnectTimer: number | null = null;
+  private reconnectAttempt = 0;
+  private lastAwarenessUserKey = '';
   private authUnsubscribe: (() => void) | null = null;
 
   constructor(token: string, events: RoomClientEvents) {
@@ -118,6 +120,9 @@ export class RoomRealtimeClient {
   }
 
   public setLocalUserAwareness(user: { userId: string; name: string; color: string }): void {
+    const key = `${user.userId}|${user.name}|${user.color}`;
+    if (key === this.lastAwarenessUserKey) return;
+    this.lastAwarenessUserKey = key;
     this.docAwareness.setLocalStateField('user', user);
     this.slidesAwareness.setLocalStateField('user', user);
   }
@@ -140,6 +145,7 @@ export class RoomRealtimeClient {
         this.ws = ws;
 
         ws.onopen = () => {
+          this.reconnectAttempt = 0;
           this.events.onConnectionStatus?.('connected');
           this.sendSyncStep1(CH_DOC_SYNC, this.docYdoc);
           this.sendSyncStep1(CH_SLIDES_SYNC, this.slidesYdoc);
@@ -170,23 +176,40 @@ export class RoomRealtimeClient {
           }
         };
 
-        ws.onclose = () => {
+        ws.onclose = (evt) => {
           if (this.closedManually) {
             this.events.onConnectionStatus?.('closed');
             return;
           }
+          // Do not fight superseded/removed/ended sessions — prevents 1.5s ping-pong reconnect loops.
+          if (evt.code === 4000 || evt.code === 4003 || evt.code === 4010) {
+            this.closedManually = true;
+            this.events.onConnectionStatus?.('closed');
+            if (evt.code === 4000) {
+              this.events.onHostNotice?.({
+                id: `${Date.now()}-${Math.random()}`,
+                level: 'info',
+                message: 'Connected from another window or refreshed session.',
+              });
+            }
+            return;
+          }
           this.events.onConnectionStatus?.('reconnecting');
+          const delayMs = Math.min(10_000, 1500 * Math.pow(2, this.reconnectAttempt));
+          this.reconnectAttempt += 1;
           this.reconnectTimer = window.setTimeout(() => {
             this.connect();
-          }, 1500);
+          }, delayMs);
         };
       })
       .catch(() => {
         if (this.closedManually) return;
         this.events.onConnectionStatus?.('reconnecting');
+        const delayMs = Math.min(10_000, 2000 * Math.pow(2, this.reconnectAttempt));
+        this.reconnectAttempt += 1;
         this.reconnectTimer = window.setTimeout(() => {
           this.connect();
-        }, 2000);
+        }, delayMs);
       });
   }
 
@@ -513,6 +536,7 @@ export class RoomRealtimeClient {
     this.closedManually = true;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     this.authUnsubscribe?.();
     this.authUnsubscribe = null;
@@ -522,7 +546,11 @@ export class RoomRealtimeClient {
     this.slidesAwareness.off('update', this.handleLocalSlidesAwareness);
     this.docAwareness.destroy();
     this.slidesAwareness.destroy();
-    this.ws?.close();
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
+      this.ws = null;
+    }
     this.docYdoc.destroy();
     this.slidesYdoc.destroy();
   }

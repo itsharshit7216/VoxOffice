@@ -41,7 +41,6 @@ import {
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { AddPeopleDialog } from './AddPeopleDialog';
 import { ChatPanel } from './ChatPanel';
-import { ControllerPermissionPopup } from './ControllerPermissionPopup';
 import { HostControllerPanel } from './HostControllerPanel';
 import { MeetingBottomBar, type MoreMenuAction } from './MeetingBottomBar';
 import { type ActiveMeetingModal, MeetingModals } from './MeetingModals';
@@ -153,7 +152,6 @@ export function MeetingRoom({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [supabaseToken, setSupabaseToken] = useState('');
   const [exportingFormat, setExportingFormat] = useState<'docx' | 'pptx' | null>(null);
-  const [permissionPopupOpen, setPermissionPopupOpen] = useState(true);
   const [docResolvedSignal, setDocResolvedSignal] = useState(0);
   const [slidesResolvedSignal, setSlidesResolvedSignal] = useState(0);
 
@@ -414,8 +412,11 @@ export function MeetingRoom({
           pushNotice('info', 'Stopped showing this file to everyone.');
         }
       },
-      onPermissionRequested: () => {
-        setPermissionPopupOpen(true);
+      onPermissionRequested: (req) => {
+        pushNotice(
+          'info',
+          `${req.authorName} requested permission to edit ${req.workspace === 'doc' ? 'Word' : 'Slides'}.`
+        );
       },
       onFileChangeResolved: ({ workspace, decision }) => {
         if (decision === 'approve') {
@@ -469,7 +470,6 @@ export function MeetingRoom({
 
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
-      client.sendLeaveMeeting();
       screen.destroy();
       voice.destroy();
       client.destroy();
@@ -624,27 +624,8 @@ export function MeetingRoom({
   const allPendingChanges = room.pendingFileChanges ?? [];
   const docPendingChanges = allPendingChanges.filter((c) => c.workspace === 'doc');
   const slidesPendingChanges = allPendingChanges.filter((c) => c.workspace === 'slides');
-  const controllerPendingChanges = allPendingChanges.filter((c) =>
-    c.workspace === 'doc' ? isDocController : isSlidesController
-  );
   const docUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'doc').length;
   const slidesUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'slides').length;
-
-  const handleSetAlwaysAskForAuthor = (authorId: string, workspace: 'doc' | 'slides') => {
-    const wsSettings = workspace === 'doc' ? docShareSettings : slidesShareSettings;
-    const author = room.participants.find((p) => p.id === authorId);
-    const currentAuto = wsSettings.autoApprovedEditorIds ?? [];
-    clientRef.current?.sendUpdateShareSettings(
-      {
-        ...wsSettings,
-        requireApproval: true,
-        autoApprovedEditorIds: currentAuto.filter(
-          (id) => id !== authorId && (!author?.authUserId || id !== author.authUserId)
-        ),
-      },
-      workspace
-    );
-  };
 
   const getRestrictedReason = (workspace: 'doc' | 'slides'): string | undefined => {
     const wsSettings = workspace === 'doc' ? docShareSettings : slidesShareSettings;
@@ -1359,22 +1340,6 @@ export function MeetingRoom({
             </button>
           </div>
         </div>
-      )}
-
-      {/* Controller Permission Requests Popup */}
-      {(isDocController || isSlidesController) && controllerPendingChanges.length > 0 && (
-        <ControllerPermissionPopup
-          pendingChanges={controllerPendingChanges}
-          getShareSettingsForWorkspace={(ws) =>
-            ws === 'doc' ? docShareSettings : slidesShareSettings
-          }
-          open={permissionPopupOpen}
-          onToggleOpen={setPermissionPopupOpen}
-          onReviewChange={(changeId, decision, options) =>
-            clientRef.current?.sendReviewFileChange(changeId, decision, options)
-          }
-          onSetAlwaysAskForAuthor={handleSetAlwaysAskForAuthor}
-        />
       )}
 
       {isController && (

@@ -636,7 +636,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    const syncUser = async () => {
+    const syncUser = async (isInitial: boolean) => {
       try {
         const u = await fetchCurrentUser();
         if (u) {
@@ -645,28 +645,44 @@ export default function App() {
             joinMuted: u.joinMuted ?? true,
             pushToTalk: u.pushToTalk ?? true,
           });
+          setUser((prev) => {
+            if (
+              prev &&
+              prev.id === u.id &&
+              prev.email === u.email &&
+              prev.name === u.name &&
+              (prev.defaultMicDeviceId ?? '') === (u.defaultMicDeviceId ?? '') &&
+              Boolean(prev.joinMuted) === Boolean(u.joinMuted) &&
+              Boolean(prev.pushToTalk) === Boolean(u.pushToTalk)
+            ) {
+              return prev;
+            }
+            return u;
+          });
+        } else if (isInitial) {
+          setUser(null);
         }
-        setUser(u);
       } catch {
-        setUser(null);
+        // Keep current signed-in user during transient background refresh errors.
+        if (isInitial) setUser(null);
       } finally {
-        setCheckingAuth(false);
+        if (isInitial) setCheckingAuth(false);
       }
     };
 
-    void syncUser();
+    void syncUser(true);
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event) => {
       if (event === 'PASSWORD_RECOVERY') {
         setPasswordRecovery(true);
-        void syncUser();
+        void syncUser(false);
       } else if (event === 'SIGNED_OUT') {
         setUser(null);
         setPasswordRecovery(false);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        void syncUser();
+        void syncUser(false);
       }
     });
 
