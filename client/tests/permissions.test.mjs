@@ -160,5 +160,26 @@ describe('client permission helpers', () => {
     assert.equal(perms.canProposeFileChange(sharedAutoApproved, editor, 'doc'), false);
     assert.equal(perms.effectiveCanEditDoc(sharedAutoApproved, viewer), false);
     assert.equal(perms.canProposeFileChange(sharedAutoApproved, viewer, 'doc'), true);
+
+    const persistentCtrlRoom = {
+      ...baseRoom,
+      presenter: {
+        presenterId: 'u-other',
+        controllerId: sharer.id,
+        controllerAuthUserId: sharer.authUserId,
+        controllerName: sharer.name,
+        activeWorkspace: 'doc',
+        activeSlideIndex: 0,
+        syncVersion: 4,
+        isSharing: true,
+        shareSettings: { editMode: 'all', allowedEditorIds: [], requireApproval: true, autoApprovedEditorIds: [] },
+      },
+    };
+    assert.equal(perms.isFileController(persistentCtrlRoom, sharer), true);
+    assert.equal(perms.isFileController(persistentCtrlRoom, { ...sharer, id: 'reconnected-id' }), true);
+    assert.equal(perms.isFileController(persistentCtrlRoom, editor), false);
+    assert.equal(perms.effectiveCanEditDoc(persistentCtrlRoom, sharer), true);
+    assert.equal(perms.effectiveCanEditDoc(persistentCtrlRoom, editor), false);
+    assert.equal(perms.canProposeFileChange(persistentCtrlRoom, editor, 'doc'), true);
   });
 });

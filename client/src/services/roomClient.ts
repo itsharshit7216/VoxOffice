@@ -10,6 +10,7 @@ import type {
   ChatMessage,
   LaserCursor,
   MeetingReaction,
+  PendingFileChangeMeta,
   PresenterState,
   Role,
   RoomPolicies,
@@ -51,6 +52,12 @@ export interface RoomClientEvents {
   onChatUpdated?: (messageId: string, isDecision: boolean) => void;
   onForceFollowSync?: (presenter: PresenterState, sharedBy?: string) => void;
   onFileShareStopped?: (presenter: PresenterState, stoppedById: string, stoppedBy?: string) => void;
+  onPermissionRequested?: (request: PendingFileChangeMeta) => void;
+  onFileChangeResolved?: (payload: {
+    workspace: WorkspaceTab;
+    decision: 'approve' | 'reject';
+    summary: string;
+  }) => void;
   onHostNotice?: (notice: ToastNotice) => void;
   onReaction?: (reaction: MeetingReaction) => void;
   onCaptionLine?: (caption: CaptionEntry) => void;
@@ -319,6 +326,14 @@ export class RoomRealtimeClient {
         String(msg.stoppedById ?? ''),
         typeof msg.stoppedBy === 'string' ? msg.stoppedBy : undefined
       );
+    } else if (type === 'PERMISSION_REQUESTED' && msg.request) {
+      this.events.onPermissionRequested?.(msg.request as PendingFileChangeMeta);
+    } else if (type === 'FILE_CHANGE_RESOLVED') {
+      this.events.onFileChangeResolved?.({
+        workspace: msg.workspace === 'doc' ? 'doc' : 'slides',
+        decision: msg.decision === 'approve' ? 'approve' : 'reject',
+        summary: String(msg.summary ?? ''),
+      });
     } else if (type === 'HOST_NOTICE') {
       this.events.onHostNotice?.({
         id: `${Date.now()}-${Math.random()}`,
@@ -390,12 +405,14 @@ export class RoomRealtimeClient {
   public sendProposeFileChange(
     workspace: WorkspaceTab,
     summary: string,
-    updateBytes: Uint8Array
+    updateBytes: Uint8Array,
+    baseVersion = 0
   ): void {
     this.sendJson({
       type: 'PROPOSE_FILE_CHANGE',
       workspace,
       summary,
+      baseVersion,
       updateBase64: bytesToBase64(updateBytes),
     });
   }
@@ -403,9 +420,20 @@ export class RoomRealtimeClient {
   public sendReviewFileChange(
     changeId: string,
     decision: 'approve' | 'reject',
-    alwaysAllow = false
+    options: boolean | { alwaysAllow?: boolean; alwaysAsk?: boolean } = false
   ): void {
-    this.sendJson({ type: 'REVIEW_FILE_CHANGE', changeId, decision, alwaysAllow });
+    const opts = typeof options === 'boolean' ? { alwaysAllow: options } : options;
+    this.sendJson({
+      type: 'REVIEW_FILE_CHANGE',
+      changeId,
+      decision,
+      alwaysAllow: Boolean(opts.alwaysAllow),
+      alwaysAsk: Boolean(opts.alwaysAsk),
+    });
+  }
+
+  public sendUndoLastCommit(workspace: WorkspaceTab): void {
+    this.sendJson({ type: 'UNDO_LAST_COMMIT', workspace });
   }
 
   public sendLaserPointer(slideIndex: number, x: number, y: number, active: boolean): void {

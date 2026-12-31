@@ -35,10 +35,12 @@ import {
   effectiveCanEditSlides,
   effectiveCanSpeak,
   effectiveCanUseTools,
+  isFileController,
 } from '@/lib/permissions';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { AddPeopleDialog } from './AddPeopleDialog';
 import { ChatPanel } from './ChatPanel';
+import { ControllerPermissionPopup } from './ControllerPermissionPopup';
 import { HostControllerPanel } from './HostControllerPanel';
 import { MeetingBottomBar, type MoreMenuAction } from './MeetingBottomBar';
 import { type ActiveMeetingModal, MeetingModals } from './MeetingModals';
@@ -150,6 +152,9 @@ export function MeetingRoom({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [supabaseToken, setSupabaseToken] = useState('');
   const [exportingFormat, setExportingFormat] = useState<'docx' | 'pptx' | null>(null);
+  const [permissionPopupOpen, setPermissionPopupOpen] = useState(true);
+  const [docResolvedSignal, setDocResolvedSignal] = useState(0);
+  const [slidesResolvedSignal, setSlidesResolvedSignal] = useState(0);
 
   const clientRef = useRef<RoomRealtimeClient | null>(null);
   const voiceRef = useRef<VoiceEngine | null>(null);
@@ -332,9 +337,18 @@ export function MeetingRoom({
         setRoom((prev) => ({ ...prev, presenter }));
         if (stoppedById && stoppedById !== initialParticipantId) {
           setStageMode('users');
-          pushNotice('info', `${stoppedBy || 'Presenter'} stopped showing the file.`);
+          pushNotice('info', `${stoppedBy || 'Controller'} stopped showing the file.`);
         } else {
           pushNotice('info', 'Stopped showing this file to everyone.');
+        }
+      },
+      onPermissionRequested: () => {
+        setPermissionPopupOpen(true);
+      },
+      onFileChangeResolved: ({ workspace, decision }) => {
+        if (decision === 'approve') {
+          if (workspace === 'doc') setDocResolvedSignal((n) => n + 1);
+          else setSlidesResolvedSignal((n) => n + 1);
         }
       },
       onHostNotice: (n) => pushNotice(n.level, n.message),
@@ -510,7 +524,15 @@ export function MeetingRoom({
 
   const isController = self.role === 'HOST' || self.role === 'CO_HOST';
   const isPresenterOrHost = isController || self.id === room.presenter.presenterId;
-  const isFileSharer = Boolean(room.presenter.isSharing) && room.presenter.presenterId === selfId;
+  const isMeetingFileController = isFileController(room, self);
+  const hasAssignedFileController = Boolean(
+    room.presenter.controllerId || room.presenter.controllerAuthUserId
+  );
+  const otherControllerName =
+    hasAssignedFileController && !isMeetingFileController
+      ? room.presenter.controllerName || 'Controller'
+      : undefined;
+  const isFileSharer = Boolean(room.presenter.isSharing) && isMeetingFileController;
   const shareSettings = room.presenter.shareSettings ?? DEFAULT_SHARE_SETTINGS;
   const canUseTools = effectiveCanUseTools(room, self);
   const canEditDoc = effectiveCanEditDoc(room, self);
@@ -518,8 +540,23 @@ export function MeetingRoom({
   const canProposeDoc = canProposeFileChange(room, self, 'doc');
   const canProposeSlides = canProposeFileChange(room, self, 'slides');
   const canSpeak = effectiveCanSpeak(room, self);
-  const docPendingChanges = (room.pendingFileChanges ?? []).filter((c) => c.workspace === 'doc');
-  const slidesPendingChanges = (room.pendingFileChanges ?? []).filter((c) => c.workspace === 'slides');
+  const allPendingChanges = room.pendingFileChanges ?? [];
+  const docPendingChanges = allPendingChanges.filter((c) => c.workspace === 'doc');
+  const slidesPendingChanges = allPendingChanges.filter((c) => c.workspace === 'slides');
+  const docUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'doc').length;
+  const slidesUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'slides').length;
+
+  const handleSetAlwaysAskForAuthor = (authorId: string) => {
+    const author = room.participants.find((p) => p.id === authorId);
+    const currentAuto = shareSettings.autoApprovedEditorIds ?? [];
+    clientRef.current?.sendUpdateShareSettings({
+      ...shareSettings,
+      requireApproval: true,
+      autoApprovedEditorIds: currentAuto.filter(
+        (id) => id !== authorId && (!author?.authUserId || id !== author.authUserId)
+      ),
+    });
+  };
 
   const getRestrictedReason = (workspace: 'doc' | 'slides'): string | undefined => {
     if (
@@ -796,7 +833,11 @@ export function MeetingRoom({
               lockFreeRoam={room.policies.lockFreeRoam}
               onToggleFollow={setFollowPresenter}
               isSharingFile={isFileSharer && room.presenter.activeWorkspace === 'slides'}
-              isSharer={isFileSharer && room.presenter.activeWorkspace === 'slides'}
+              isController={isMeetingFileController}
+              controllerName={otherControllerName || room.presenter.controllerName}
+              commitVersion={room.presenter.slidesCommitVersion ?? 0}
+              resolvedSignal={slidesResolvedSignal}
+              undoCount={slidesUndoCount}
               canPropose={canProposeSlides}
               restrictedReason={getRestrictedReason('slides')}
               shareSettings={shareSettings}
@@ -805,12 +846,13 @@ export function MeetingRoom({
               onShareWindow={(slideIndex) => handleShareCurrentFile('slides', slideIndex)}
               onStopShareWindow={handleStopShareCurrentFile}
               onUpdateShareSettings={(next) => clientRef.current?.sendUpdateShareSettings(next)}
-              onReviewChange={(changeId, decision, alwaysAllow) =>
-                clientRef.current?.sendReviewFileChange(changeId, decision, alwaysAllow)
+              onReviewChange={(changeId, decision, options) =>
+                clientRef.current?.sendReviewFileChange(changeId, decision, options)
               }
-              onProposeChange={(summary, bytes) =>
-                clientRef.current?.sendProposeFileChange('slides', summary, bytes)
+              onProposeChange={(summary, bytes, baseVersion) =>
+                clientRef.current?.sendProposeFileChange('slides', summary, bytes, baseVersion)
               }
+              onUndoLastCommit={() => clientRef.current?.sendUndoLastCommit('slides')}
               laserCursors={laserCursors}
               onNotice={pushNotice}
             />
@@ -827,7 +869,11 @@ export function MeetingRoom({
               selfColor={self.color}
               canEdit={canEditDoc}
               canPropose={canProposeDoc}
-              isSharer={isFileSharer && room.presenter.activeWorkspace === 'doc'}
+              isController={isMeetingFileController}
+              controllerName={otherControllerName || room.presenter.controllerName}
+              commitVersion={room.presenter.docCommitVersion ?? 0}
+              resolvedSignal={docResolvedSignal}
+              undoCount={docUndoCount}
               isDocLocked={room.policies.docLocked}
               restrictedReason={getRestrictedReason('doc')}
               isSharingFile={isFileSharer && room.presenter.activeWorkspace === 'doc'}
@@ -837,12 +883,13 @@ export function MeetingRoom({
               onShareWindow={() => handleShareCurrentFile('doc')}
               onStopShareWindow={handleStopShareCurrentFile}
               onUpdateShareSettings={(next) => clientRef.current?.sendUpdateShareSettings(next)}
-              onReviewChange={(changeId, decision, alwaysAllow) =>
-                clientRef.current?.sendReviewFileChange(changeId, decision, alwaysAllow)
+              onReviewChange={(changeId, decision, options) =>
+                clientRef.current?.sendReviewFileChange(changeId, decision, options)
               }
-              onProposeChange={(summary, bytes) =>
-                clientRef.current?.sendProposeFileChange('doc', summary, bytes)
+              onProposeChange={(summary, bytes, baseVersion) =>
+                clientRef.current?.sendProposeFileChange('doc', summary, bytes, baseVersion)
               }
+              onUndoLastCommit={() => clientRef.current?.sendUndoLastCommit('doc')}
               onNotice={pushNotice}
             />
           )}
@@ -1188,6 +1235,20 @@ export function MeetingRoom({
             </button>
           </div>
         </div>
+      )}
+
+      {/* Controller Permission Requests Popup */}
+      {isMeetingFileController && allPendingChanges.length > 0 && (
+        <ControllerPermissionPopup
+          pendingChanges={allPendingChanges}
+          shareSettings={shareSettings}
+          open={permissionPopupOpen}
+          onToggleOpen={setPermissionPopupOpen}
+          onReviewChange={(changeId, decision, options) =>
+            clientRef.current?.sendReviewFileChange(changeId, decision, options)
+          }
+          onSetAlwaysAskForAuthor={handleSetAlwaysAskForAuthor}
+        />
       )}
 
       <AddPeopleDialog

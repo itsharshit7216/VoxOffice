@@ -3,9 +3,23 @@ import type { Participant, RoomSnapshot, SharedFileEditSettings, WorkspaceTab } 
 export const DEFAULT_SHARE_SETTINGS: SharedFileEditSettings = {
   editMode: 'all',
   allowedEditorIds: [],
-  requireApproval: false,
+  requireApproval: true,
   autoApprovedEditorIds: [],
 };
+
+export function isFileController(
+  room: Pick<RoomSnapshot, 'presenter'>,
+  p: Pick<Participant, 'id' | 'authUserId'>
+): boolean {
+  const { controllerId, controllerAuthUserId, isSharing, presenterId } = room.presenter;
+  if (controllerId || controllerAuthUserId) {
+    return (
+      (Boolean(controllerId) && p.id === controllerId) ||
+      (Boolean(controllerAuthUserId) && Boolean(p.authUserId) && p.authUserId === controllerAuthUserId)
+    );
+  }
+  return Boolean(isSharing) && p.id === presenterId;
+}
 
 function isAutoApprovedEditor(
   settings: SharedFileEditSettings,
@@ -54,7 +68,7 @@ export function isAllowedSharedFileEditor(
   workspace: WorkspaceTab
 ): boolean {
   if (room.status === 'ENDED') return false;
-  if (room.presenter.presenterId === p.id) return true;
+  if (isFileController(room, p)) return true;
   if (!effectiveCanUseTools(room, p)) return false;
   if (workspace === 'doc' && room.policies.docLocked && !isHostOrCoHost(p.role)) return false;
   if (workspace === 'slides' && room.policies.slidesLocked && !isHostOrCoHost(p.role) && p.role !== 'PRESENTER') {
@@ -76,16 +90,16 @@ export function canProposeFileChange(
 ): boolean {
   const settings = getActiveShareSettings(room, workspace);
   if (!settings || !settings.requireApproval) return false;
-  if (room.presenter.presenterId === p.id) return false;
+  if (isFileController(room, p)) return false;
   if (isAutoApprovedEditor(settings, p)) return false;
   return isAllowedSharedFileEditor(room, p, workspace);
 }
 
 export function effectiveCanEditDoc(room: RoomSnapshot, p: Participant): boolean {
   if (room.status === 'ENDED') return false;
+  if (isFileController(room, p)) return true;
   const settings = getActiveShareSettings(room, 'doc');
   if (settings) {
-    if (room.presenter.presenterId === p.id) return true;
     if (!isAllowedSharedFileEditor(room, p, 'doc')) return false;
     return !settings.requireApproval || isAutoApprovedEditor(settings, p);
   }
@@ -97,9 +111,9 @@ export function effectiveCanEditDoc(room: RoomSnapshot, p: Participant): boolean
 
 export function effectiveCanEditSlides(room: RoomSnapshot, p: Participant): boolean {
   if (room.status === 'ENDED') return false;
+  if (isFileController(room, p)) return true;
   const settings = getActiveShareSettings(room, 'slides');
   if (settings) {
-    if (room.presenter.presenterId === p.id) return true;
     if (!isAllowedSharedFileEditor(room, p, 'slides')) return false;
     return !settings.requireApproval || isAutoApprovedEditor(settings, p);
   }

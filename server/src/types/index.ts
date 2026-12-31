@@ -45,6 +45,16 @@ export interface PendingFileChangeMeta {
   authorName: string;
   summary: string;
   createdAt: number;
+  baseVersion?: number;
+  hasConflict?: boolean;
+}
+
+export interface CommitHistoryMeta {
+  id: string;
+  workspace: WorkspaceTab;
+  authorName: string;
+  summary: string;
+  createdAt: number;
 }
 
 export interface PresenterState {
@@ -53,6 +63,11 @@ export interface PresenterState {
   activeSlideIndex: number;
   syncVersion: number;
   isSharing?: boolean;
+  controllerId?: string;
+  controllerAuthUserId?: string;
+  controllerName?: string;
+  docCommitVersion?: number;
+  slidesCommitVersion?: number;
   shareSettings?: SharedFileEditSettings;
 }
 
@@ -150,6 +165,7 @@ export interface RoomSnapshot {
   chat: ChatMessage[];
   auditLogs: AuditEntry[];
   pendingFileChanges?: PendingFileChangeMeta[];
+  commitHistory?: CommitHistoryMeta[];
 }
 
 export interface HostPreset {

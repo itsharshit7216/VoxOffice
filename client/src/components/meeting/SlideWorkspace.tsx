@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignLeft,
@@ -6,6 +6,7 @@ import {
   Bold,
   Circle,
   Copy,
+  Crown,
   Eye,
   FileUp,
   Heading,
@@ -21,6 +22,7 @@ import {
   Table as TableIcon,
   Trash2,
   Type,
+  Undo2,
 } from 'lucide-react';
 import * as Y from 'yjs';
 import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
@@ -55,7 +57,11 @@ interface SlideWorkspaceProps {
   selfId: string;
   canEdit: boolean;
   canPropose: boolean;
-  isSharer: boolean;
+  isController: boolean;
+  controllerName?: string;
+  commitVersion: number;
+  resolvedSignal: number;
+  undoCount: number;
   isSlidesLocked: boolean;
   restrictedReason?: string;
   isPresenterOrHost: boolean;
@@ -71,8 +77,13 @@ interface SlideWorkspaceProps {
   onShareWindow: (slideIndex: number) => void;
   onStopShareWindow: () => void;
   onUpdateShareSettings: (next: SharedFileEditSettings) => void;
-  onReviewChange: (changeId: string, decision: 'approve' | 'reject', alwaysAllow?: boolean) => void;
-  onProposeChange: (summary: string, updateBytes: Uint8Array) => void;
+  onReviewChange: (
+    changeId: string,
+    decision: 'approve' | 'reject',
+    options?: { alwaysAllow?: boolean; alwaysAsk?: boolean }
+  ) => void;
+  onProposeChange: (summary: string, updateBytes: Uint8Array, baseVersion: number) => void;
+  onUndoLastCommit: () => void;
   laserCursors: LaserCursor[];
   onNotice: (level: 'info' | 'warning' | 'error', message: string) => void;
 }
@@ -88,7 +99,11 @@ export function SlideWorkspace({
   selfId,
   canEdit,
   canPropose,
-  isSharer,
+  isController,
+  controllerName,
+  commitVersion,
+  resolvedSignal,
+  undoCount,
   isSlidesLocked,
   restrictedReason,
   isPresenterOrHost,
@@ -106,13 +121,23 @@ export function SlideWorkspace({
   onUpdateShareSettings,
   onReviewChange,
   onProposeChange,
+  onUndoLastCommit,
   laserCursors,
   onNotice,
 }: SlideWorkspaceProps) {
-  const [draftState, setDraftState] = useState<{ ydoc: Y.Doc; baseVector: Uint8Array } | null>(null);
+  const [draftState, setDraftState] = useState<{
+    ydoc: Y.Doc;
+    baseVector: Uint8Array;
+    baseVersion: number;
+  } | null>(null);
   const [draftSummary, setDraftSummary] = useState('');
+  const [hasLocalChanges, setHasLocalChanges] = useState(false);
+  const [hasRemoteUpdates, setHasRemoteUpdates] = useState(false);
+  const hasLocalChangesRef = useRef(false);
+  hasLocalChangesRef.current = hasLocalChanges;
+  const isLocalDraft = Boolean(canPropose && draftState);
   const activeYdoc = draftState?.ydoc ?? client.slidesYdoc;
-  const effectiveCanEdit = canEdit || Boolean(draftState);
+  const effectiveCanEdit = canEdit || isLocalDraft;
 
   const [slides, setSlides] = useState<SlideData[]>(() => readSlidesFromYDoc(client.slidesYdoc));
   const [localSlideIndex, setLocalSlideIndex] = useState(presenter.activeSlideIndex);
@@ -129,41 +154,67 @@ export function SlideWorkspace({
   const pptxFileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    return () => {
-      draftState?.ydoc.destroy();
-    };
-  }, [draftState]);
-
-  const startDraft = () => {
+  const createFreshLocalDraft = useCallback(() => {
     const ydoc = new Y.Doc();
-    Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(client.slidesYdoc));
+    Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(client.slidesYdoc), 'seed');
     const baseVector = Y.encodeStateVector(client.slidesYdoc);
+    setHasLocalChanges(false);
+    setHasRemoteUpdates(false);
     setDraftSummary('');
-    setDraftState({ ydoc, baseVector });
+    setDraftState({ ydoc, baseVector, baseVersion: commitVersion });
     setSelectedElId(null);
     setEditingElId(null);
-  };
+  }, [client.slidesYdoc, commitVersion]);
 
-  const discardDraft = () => {
-    setDraftState(null);
-    setDraftSummary('');
-    setSelectedElId(null);
-    setEditingElId(null);
-  };
+  useEffect(() => {
+    if (canPropose) {
+      createFreshLocalDraft();
+    } else {
+      setDraftState(null);
+      setHasLocalChanges(false);
+      setHasRemoteUpdates(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canPropose, resolvedSignal]);
+
+  useEffect(() => {
+    if (!draftState) return;
+    const localDoc = draftState.ydoc;
+    const onLocalUpdate = (_u: Uint8Array, origin: unknown) => {
+      if (origin === 'seed' || origin === 'remote-sync') return;
+      const diff = Y.encodeStateAsUpdate(localDoc, draftState.baseVector);
+      setHasLocalChanges(diff.byteLength > 2);
+    };
+    const onLiveUpdate = (_u: Uint8Array, origin: unknown) => {
+      if (origin === 'db-load') return;
+      if (!hasLocalChangesRef.current) {
+        Y.applyUpdate(localDoc, Y.encodeStateAsUpdate(client.slidesYdoc), 'remote-sync');
+      } else {
+        setHasRemoteUpdates(true);
+      }
+    };
+    localDoc.on('update', onLocalUpdate);
+    client.slidesYdoc.on('update', onLiveUpdate);
+    return () => {
+      localDoc.off('update', onLocalUpdate);
+      client.slidesYdoc.off('update', onLiveUpdate);
+      window.setTimeout(() => localDoc.destroy(), 0);
+    };
+  }, [draftState, client.slidesYdoc]);
 
   const submitDraft = () => {
     if (!draftState) return;
     const diff = Y.encodeStateAsUpdate(draftState.ydoc, draftState.baseVector);
     if (diff.byteLength <= 2) {
-      onNotice('warning', 'Make a change in your draft before submitting.');
+      onNotice('warning', 'Make a local change before requesting permission.');
       return;
     }
-    onProposeChange(draftSummary.trim() || 'Proposed slide edit', diff);
-    setDraftState(null);
+    onProposeChange(
+      draftSummary.trim() || 'Requested slide edit',
+      diff,
+      draftState.baseVersion
+    );
     setDraftSummary('');
-    setSelectedElId(null);
-    setEditingElId(null);
   };
 
   useEffect(() => {
@@ -609,6 +660,28 @@ export function SlideWorkspace({
             </>
           )}
 
+          {isController && (
+            <>
+              <span className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#7c5dfa]/15 border border-violet-400/40 text-[11px] font-semibold text-violet-900">
+                <Crown className="h-3 w-3 text-[#7c5dfa]" />
+                Controller
+              </span>
+              <button
+                type="button"
+                disabled={undoCount === 0}
+                onClick={onUndoLastCommit}
+                title={
+                  undoCount > 0
+                    ? `Undo latest committed change (${undoCount} available)`
+                    : 'No committed changes to undo'
+                }
+                className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-45 text-xs font-medium text-slate-900 flex items-center gap-1 transition"
+              >
+                <Undo2 className="h-3.5 w-3.5 text-slate-700" />
+                <span>Undo{undoCount > 0 ? ` (${undoCount})` : ''}</span>
+              </button>
+            </>
+          )}
           <input
             ref={pptxFileInputRef}
             type="file"
@@ -616,7 +689,7 @@ export function SlideWorkspace({
             className="hidden"
             onChange={handleImportPptx}
           />
-          {canEdit && !draftState && (
+          {canEdit && !isLocalDraft && (
             <button
               type="button"
               disabled={importing}
@@ -634,6 +707,7 @@ export function SlideWorkspace({
           <ShareFileButton
             isSharing={isSharingFile}
             shareTitle="Show this slide on every participant's screen"
+            controllerLockedBy={!isController ? controllerName : undefined}
             shareSettings={shareSettings}
             participants={participants}
             selfId={selfId}
@@ -819,20 +893,23 @@ export function SlideWorkspace({
       )}
 
       <PendingChangesBanner
-        isSharer={isSharer}
+        isController={isController}
         canEdit={canEdit}
         canPropose={canPropose}
-        isDrafting={Boolean(draftState)}
+        isLocalDraft={isLocalDraft}
+        hasLocalChanges={hasLocalChanges}
+        hasRemoteUpdates={hasRemoteUpdates}
         draftSummary={draftSummary}
         onChangeDraftSummary={setDraftSummary}
-        onStartDraft={startDraft}
-        onSubmitDraft={submitDraft}
-        onDiscardDraft={discardDraft}
+        onRequestPermission={submitDraft}
+        onDiscardDraft={createFreshLocalDraft}
+        onSyncLatest={createFreshLocalDraft}
         pendingChanges={pendingChanges}
         onReviewChange={onReviewChange}
         lockedLabel={
           restrictedReason || (isSlidesLocked ? 'Slide deck locked by host.' : 'Read-only access.')
         }
+        controllerName={controllerName}
         selfId={selfId}
       />
 

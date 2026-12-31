@@ -15,6 +15,7 @@ import type { Participant, PendingFileChangeMeta, SharedFileEditSettings } from 
 interface ShareFileButtonProps {
   isSharing: boolean;
   shareTitle: string;
+  controllerLockedBy?: string;
   shareSettings: SharedFileEditSettings;
   participants: Participant[];
   selfId: string;
@@ -22,12 +23,17 @@ interface ShareFileButtonProps {
   onShare: () => void;
   onStopShare: () => void;
   onUpdateSettings: (next: SharedFileEditSettings) => void;
-  onReviewChange: (changeId: string, decision: 'approve' | 'reject', alwaysAllow?: boolean) => void;
+  onReviewChange: (
+    changeId: string,
+    decision: 'approve' | 'reject',
+    options?: { alwaysAllow?: boolean; alwaysAsk?: boolean }
+  ) => void;
 }
 
 export function ShareFileButton({
   isSharing,
   shareTitle,
+  controllerLockedBy,
   shareSettings,
   participants,
   selfId,
@@ -135,6 +141,17 @@ export function ShareFileButton({
       : otherParticipants;
 
   if (!isSharing) {
+    if (controllerLockedBy) {
+      return (
+        <span
+          title={`${controllerLockedBy} is the Controller for this meeting`}
+          className="px-2.5 py-1 rounded-md glass-subpanel text-[11px] font-medium text-slate-700 inline-flex items-center gap-1.5 shrink-0"
+        >
+          <ShieldCheck className="h-3.5 w-3.5 text-[#7c5dfa]" />
+          Controller: {controllerLockedBy}
+        </span>
+      );
+    }
     return (
       <button
         type="button"
@@ -340,7 +357,7 @@ export function ShareFileButton({
                       <div className="flex flex-wrap items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => onReviewChange(chg.id, 'approve', false)}
+                          onClick={() => onReviewChange(chg.id, 'approve', { alwaysAllow: false })}
                           className="flex-1 py-1 rounded-md glass-btn-primary text-white text-[10px] font-medium flex items-center justify-center gap-1 transition"
                           title="Approve this commit only"
                         >
@@ -348,15 +365,15 @@ export function ShareFileButton({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onReviewChange(chg.id, 'approve', true)}
+                          onClick={() => onReviewChange(chg.id, 'approve', { alwaysAsk: true })}
                           className="flex-1 py-1 rounded-md glass-btn-secondary text-slate-900 text-[10px] font-medium transition"
-                          title="Approve and don't ask this user again"
+                          title="Approve and always ask this user every time"
                         >
-                          Always allow
+                          Always Ask
                         </button>
                         <button
                           type="button"
-                          onClick={() => onReviewChange(chg.id, 'reject', false)}
+                          onClick={() => onReviewChange(chg.id, 'reject', { alwaysAsk: true })}
                           className="px-2 py-1 rounded-md border border-rose-500/35 bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 text-[10px] font-medium flex items-center justify-center transition"
                           title="Reject change"
                         >

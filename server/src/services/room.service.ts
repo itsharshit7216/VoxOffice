@@ -45,12 +45,14 @@ import {
   upsertParticipant,
 } from '../repositories/supabase.repository.js';
 import { exportDocxBuffer, exportPptxBuffer } from './office.service.js';
+import { revertYDocToSnapshot } from './yjsRevert.service.js';
 import { createUserSupabaseClient, supabaseAdmin } from '../config/supabase.js';
 import { seedBlankWorkspace } from './templates.service.js';
 import type {
   AuditEntry,
   AuthTokenPayload,
   ChatMessage,
+  CommitHistoryMeta,
   Participant,
   PendingFileChangeMeta,
   PresenterState,
@@ -67,12 +69,59 @@ interface PendingFileChangeRecord extends PendingFileChangeMeta {
   updateBytes: Uint8Array;
 }
 
+interface CommitHistoryRecord extends CommitHistoryMeta {
+  prevStateBytes: Uint8Array;
+}
+
 const DEFAULT_SHARE_SETTINGS: SharedFileEditSettings = {
   editMode: 'all',
   allowedEditorIds: [],
-  requireApproval: false,
+  requireApproval: true,
   autoApprovedEditorIds: [],
 };
+
+const MAX_COMMIT_HISTORY = 20;
+
+export function isFileController(
+  room: Pick<RoomRuntime, 'presenter'>,
+  p: Pick<Participant, 'id' | 'authUserId'>
+): boolean {
+  const { controllerId, controllerAuthUserId, isSharing, presenterId } = room.presenter;
+  if (controllerId || controllerAuthUserId) {
+    return (
+      (Boolean(controllerId) && p.id === controllerId) ||
+      (Boolean(controllerAuthUserId) && Boolean(p.authUserId) && p.authUserId === controllerAuthUserId)
+    );
+  }
+  return Boolean(isSharing) && p.id === presenterId;
+}
+
+function getCurrentCommitVersion(room: RoomRuntime, workspace: WorkspaceTab): number {
+  return workspace === 'doc'
+    ? (room.presenter.docCommitVersion ?? 0)
+    : (room.presenter.slidesCommitVersion ?? 0);
+}
+
+function bumpCommitVersion(room: RoomRuntime, workspace: WorkspaceTab): number {
+  if (workspace === 'doc') {
+    const next = (room.presenter.docCommitVersion ?? 0) + 1;
+    room.presenter.docCommitVersion = next;
+    return next;
+  }
+  const next = (room.presenter.slidesCommitVersion ?? 0) + 1;
+  room.presenter.slidesCommitVersion = next;
+  return next;
+}
+
+function findControllerConnection(room: RoomRuntime): ActiveConnection | null {
+  for (const [uid, conn] of room.connections.entries()) {
+    const p = room.participants.get(uid);
+    if (p && isFileController(room, p)) {
+      return conn;
+    }
+  }
+  return room.connections.get(room.presenter.presenterId) ?? null;
+}
 
 function isAutoApprovedEditor(
   settings: SharedFileEditSettings,
@@ -137,6 +186,7 @@ export interface RoomRuntime {
   chat: ChatMessage[];
   auditLogs: AuditEntry[];
   pendingFileChanges: Map<string, PendingFileChangeRecord>;
+  commitHistory: CommitHistoryRecord[];
   docYdoc: Y.Doc;
   slidesYdoc: Y.Doc;
   docAwareness: awarenessProtocol.Awareness;
@@ -429,7 +479,7 @@ function isAllowedSharedFileEditor(
   workspace: WorkspaceTab
 ): boolean {
   if (room.status === 'ENDED') return false;
-  if (room.presenter.presenterId === p.id) return true;
+  if (isFileController(room, p)) return true;
   if (!effectiveCanUseTools(room, p)) return false;
   if (workspace === 'doc' && room.policies.docLocked && !isHostOrCoHost(p.role)) return false;
   if (
@@ -456,16 +506,16 @@ function canProposeFileChange(
 ): boolean {
   const settings = getActiveShareSettings(room, workspace);
   if (!settings || !settings.requireApproval) return false;
-  if (room.presenter.presenterId === p.id) return false;
+  if (isFileController(room, p)) return false;
   if (isAutoApprovedEditor(settings, p)) return false;
   return isAllowedSharedFileEditor(room, p, workspace);
 }
 
 export function effectiveCanEditDoc(room: RoomRuntime, p: Participant): boolean {
   if (room.status === 'ENDED') return false;
+  if (isFileController(room, p)) return true;
   const settings = getActiveShareSettings(room, 'doc');
   if (settings) {
-    if (room.presenter.presenterId === p.id) return true;
     if (!isAllowedSharedFileEditor(room, p, 'doc')) return false;
     return !settings.requireApproval || isAutoApprovedEditor(settings, p);
   }
@@ -477,9 +527,9 @@ export function effectiveCanEditDoc(room: RoomRuntime, p: Participant): boolean 
 
 export function effectiveCanEditSlides(room: RoomRuntime, p: Participant): boolean {
   if (room.status === 'ENDED') return false;
+  if (isFileController(room, p)) return true;
   const settings = getActiveShareSettings(room, 'slides');
   if (settings) {
-    if (room.presenter.presenterId === p.id) return true;
     if (!isAllowedSharedFileEditor(room, p, 'slides')) return false;
     return !settings.requireApproval || isAutoApprovedEditor(settings, p);
   }
@@ -520,6 +570,9 @@ export async function flushRoomYDocs(room: RoomRuntime, sbOverride?: SbClient): 
 
 function wireRoomYDocs(room: RoomRuntime): void {
   room.docYdoc.on('update', (update: Uint8Array, origin: unknown) => {
+    if (origin !== 'db-load' && origin !== 'approval' && origin !== 'undo') {
+      bumpCommitVersion(room, 'doc');
+    }
     scheduleRoomSave(room);
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, CH_DOC_SYNC);
@@ -533,6 +586,9 @@ function wireRoomYDocs(room: RoomRuntime): void {
   });
 
   room.slidesYdoc.on('update', (update: Uint8Array, origin: unknown) => {
+    if (origin !== 'db-load' && origin !== 'approval' && origin !== 'undo') {
+      bumpCommitVersion(room, 'slides');
+    }
     scheduleRoomSave(room);
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, CH_SLIDES_SYNC);
@@ -674,6 +730,7 @@ export async function getOrLoadRoomById(
     chat,
     auditLogs,
     pendingFileChanges: new Map(),
+    commitHistory: [],
     docYdoc,
     slidesYdoc,
     docAwareness: new awarenessProtocol.Awareness(docYdoc),
@@ -718,12 +775,24 @@ export function buildRoomSnapshot(
   viewer?: Participant | null
 ): RoomSnapshot {
   const isController = !viewer ? false : isHostOrCoHost(viewer.role);
-  const isSharer = !viewer ? false : room.presenter.presenterId === viewer.id;
+  const isSharer = !viewer ? false : isFileController(room, viewer);
   const pendingList = room.pendingFileChanges ? Array.from(room.pendingFileChanges.values()) : [];
   const visiblePending: PendingFileChangeMeta[] = pendingList
     .filter((entry) => (!viewer ? false : isSharer || isController || entry.authorId === viewer.id))
-    .map(({ updateBytes: _omit, ...meta }) => meta)
+    .map(({ updateBytes: _omit, ...meta }) => ({
+      ...meta,
+      hasConflict:
+        typeof meta.baseVersion === 'number' &&
+        meta.baseVersion < getCurrentCommitVersion(room, meta.workspace),
+    }))
     .sort((a, b) => b.createdAt - a.createdAt);
+
+  const visibleHistory: CommitHistoryMeta[] =
+    viewer && isSharer
+      ? (room.commitHistory ?? [])
+          .map(({ prevStateBytes: _omit, ...meta }) => meta)
+          .reverse()
+      : [];
 
   return {
     id: room.id,
@@ -745,6 +814,7 @@ export function buildRoomSnapshot(
     chat: room.chat.slice(-120),
     auditLogs: isController ? room.auditLogs.slice(0, 60) : [],
     pendingFileChanges: visiblePending,
+    commitHistory: visibleHistory,
   };
 }
 
@@ -1645,8 +1715,7 @@ async function handleJsonClientMessage(
   if (type === 'SHARE_FILE_VIEW') {
     if (room.status === 'ENDED') return;
     if (msg.active === false) {
-      const canStop =
-        room.presenter.presenterId === actor.id || isHostOrCoHost(actor.role);
+      const canStop = isFileController(room, actor) || isHostOrCoHost(actor.role);
       if (!canStop) return;
 
       room.presenter.isSharing = false;
@@ -1697,14 +1766,38 @@ async function handleJsonClientMessage(
       });
       return;
     }
+
+    // First user who clicks Share Window becomes the Controller and stays Controller for the meeting.
+    const hasExistingController = Boolean(
+      room.presenter.controllerId || room.presenter.controllerAuthUserId
+    );
+    if (hasExistingController && !isFileController(room, actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: `${room.presenter.controllerName || 'Another participant'} is the Controller for this meeting.`,
+      });
+      return;
+    }
+
     const workspace = msg.activeWorkspace === 'doc' ? 'doc' : 'slides';
     const rawSlideIdx = Number(msg.activeSlideIndex ?? 0);
     const slideIndex = Number.isFinite(rawSlideIdx) && rawSlideIdx >= 0 ? Math.floor(rawSlideIdx) : 0;
 
-    const existingSettings =
-      room.presenter.presenterId === actor.id && room.presenter.shareSettings
-        ? room.presenter.shareSettings
-        : { ...DEFAULT_SHARE_SETTINGS, allowedEditorIds: [] };
+    if (!hasExistingController) {
+      room.presenter.controllerId = actor.id;
+      room.presenter.controllerAuthUserId = actor.authUserId;
+      room.presenter.controllerName = actor.name;
+    } else {
+      room.presenter.controllerId = actor.id;
+      room.presenter.controllerName = actor.name;
+    }
+
+    const existingSettings = room.presenter.shareSettings ?? {
+      ...DEFAULT_SHARE_SETTINGS,
+      allowedEditorIds: [],
+      autoApprovedEditorIds: [],
+    };
     const nextSettings =
       msg.shareSettings !== undefined
         ? sanitizeShareSettings(msg.shareSettings)
@@ -1712,7 +1805,8 @@ async function handleJsonClientMessage(
 
     room.presenter.presenterId = actor.id;
     room.presenter.activeWorkspace = workspace;
-    room.presenter.activeSlideIndex = workspace === 'slides' ? slideIndex : room.presenter.activeSlideIndex;
+    room.presenter.activeSlideIndex =
+      workspace === 'slides' ? slideIndex : room.presenter.activeSlideIndex;
     room.presenter.isSharing = true;
     room.presenter.shareSettings = nextSettings;
     room.presenter.syncVersion += 1;
@@ -1734,7 +1828,7 @@ async function handleJsonClientMessage(
     recordAudit(
       room,
       actor.name,
-      'SHARED_FILE_VIEW',
+      hasExistingController ? 'SHARED_FILE_VIEW' : 'CONTROLLER_ASSIGNED',
       workspace === 'doc' ? 'Word document' : `Slide #${slideIndex + 1}`,
       actor.authUserId,
       sb ?? undefined
@@ -1744,14 +1838,12 @@ async function handleJsonClientMessage(
   }
 
   if (type === 'UPDATE_SHARE_SETTINGS') {
-    if (room.status === 'ENDED' || !room.presenter.isSharing) return;
-    const canConfigure =
-      room.presenter.presenterId === actor.id || isHostOrCoHost(actor.role);
-    if (!canConfigure) {
+    if (room.status === 'ENDED') return;
+    if (!isFileController(room, actor)) {
       sendJson(ws, {
         type: 'HOST_NOTICE',
         level: 'warning',
-        message: 'Only the person sharing this file can change edit permissions.',
+        message: 'Only the Controller can change collaboration permissions.',
       });
       return;
     }
@@ -1779,7 +1871,7 @@ async function handleJsonClientMessage(
       sendJson(ws, {
         type: 'HOST_NOTICE',
         level: 'warning',
-        message: 'You do not have permission to propose changes to this file.',
+        message: 'You do not have permission to request changes to this file.',
       });
       return;
     }
@@ -1787,7 +1879,7 @@ async function handleJsonClientMessage(
       sendJson(ws, {
         type: 'HOST_NOTICE',
         level: 'warning',
-        message: 'Pending approval queue is full. Wait for the sharer to review existing changes.',
+        message: 'Pending approval queue is full. Wait for the Controller to review existing requests.',
       });
       return;
     }
@@ -1813,7 +1905,7 @@ async function handleJsonClientMessage(
       return;
     }
 
-    // Validate the Yjs update on an isolated clone before queueing it
+    // Validate the Yjs update merges cleanly on an isolated clone before queueing it
     try {
       const probe = new Y.Doc();
       Y.applyUpdate(probe, Y.encodeStateAsUpdate(targetDoc));
@@ -1832,32 +1924,43 @@ async function handleJsonClientMessage(
       typeof msg.summary === 'string' && msg.summary.trim()
         ? msg.summary.trim().slice(0, 140)
         : workspace === 'doc'
-          ? 'Proposed document edit'
-          : 'Proposed slide edit';
+          ? 'Requested document edit'
+          : 'Requested slide edit';
+
+    const currentVersion = getCurrentCommitVersion(room, workspace);
+    const rawBaseVersion = Number(msg.baseVersion);
+    const baseVersion =
+      Number.isFinite(rawBaseVersion) && rawBaseVersion >= 0
+        ? Math.floor(rawBaseVersion)
+        : currentVersion;
 
     const changeId = `chg-${crypto.randomUUID().slice(0, 8)}`;
-    room.pendingFileChanges.set(changeId, {
+    const hasConflict = baseVersion < currentVersion;
+    const record: PendingFileChangeRecord = {
       id: changeId,
       workspace,
       authorId: actor.id,
       authorName: actor.name,
       summary,
       createdAt: Date.now(),
+      baseVersion,
+      hasConflict,
       updateBytes: new Uint8Array(updateBytes),
-    });
+    };
+    room.pendingFileChanges.set(changeId, record);
 
-    const sharerConn = room.connections.get(room.presenter.presenterId);
-    if (sharerConn) {
-      sendJson(sharerConn.ws, {
-        type: 'HOST_NOTICE',
-        level: 'info',
-        message: `${actor.name} submitted a change for approval: "${summary}"`,
+    const controllerConn = findControllerConnection(room);
+    if (controllerConn) {
+      const { updateBytes: _omit, ...meta } = record;
+      sendJson(controllerConn.ws, {
+        type: 'PERMISSION_REQUESTED',
+        request: meta,
       });
     }
     sendJson(ws, {
       type: 'HOST_NOTICE',
       level: 'info',
-      message: 'Change submitted — waiting for approval from the sharer.',
+      message: 'Permission request sent to the Controller.',
     });
     recordAudit(room, actor.name, 'PROPOSED_FILE_CHANGE', summary, actor.authUserId, sb ?? undefined);
     broadcastRoomSnapshot(room);
@@ -1866,59 +1969,99 @@ async function handleJsonClientMessage(
 
   if (type === 'REVIEW_FILE_CHANGE') {
     if (room.status === 'ENDED') return;
-    if (actor.id !== room.presenter.presenterId) {
+    if (!isFileController(room, actor)) {
       sendJson(ws, {
         type: 'HOST_NOTICE',
         level: 'warning',
-        message: 'Only the person sharing this file can approve or reject changes.',
+        message: 'Only the Controller can approve or reject changes.',
       });
       return;
     }
     const changeId = typeof msg.changeId === 'string' ? msg.changeId : '';
     const decision = msg.decision === 'approve' ? 'approve' : 'reject';
     const alwaysAllow = Boolean(msg.alwaysAllow);
+    const alwaysAsk = Boolean(msg.alwaysAsk);
     const record = room.pendingFileChanges.get(changeId);
     if (!record) return;
 
     room.pendingFileChanges.delete(changeId);
     const authorConn = room.connections.get(record.authorId);
 
+    const updateAuthorAskPreference = () => {
+      if (!room.presenter.shareSettings) {
+        room.presenter.shareSettings = {
+          ...DEFAULT_SHARE_SETTINGS,
+          allowedEditorIds: [],
+          autoApprovedEditorIds: [],
+        };
+      }
+      const author = room.participants.get(record.authorId);
+      const currentAuto = room.presenter.shareSettings.autoApprovedEditorIds ?? [];
+      if (alwaysAsk) {
+        room.presenter.shareSettings = {
+          ...room.presenter.shareSettings,
+          requireApproval: true,
+          autoApprovedEditorIds: currentAuto.filter(
+            (id) => id !== record.authorId && (!author?.authUserId || id !== author.authUserId)
+          ),
+        };
+        room.presenter.syncVersion += 1;
+        if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      } else if (alwaysAllow && !currentAuto.includes(record.authorId)) {
+        room.presenter.shareSettings = {
+          ...room.presenter.shareSettings,
+          autoApprovedEditorIds: [...currentAuto, record.authorId],
+        };
+        room.presenter.syncVersion += 1;
+        if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      }
+    };
+
     if (decision === 'approve') {
       const targetDoc = record.workspace === 'doc' ? room.docYdoc : room.slidesYdoc;
+      const prevStateBytes = Y.encodeStateAsUpdate(targetDoc);
       try {
         Y.applyUpdate(targetDoc, record.updateBytes, 'approval');
-        if (alwaysAllow && room.presenter.shareSettings) {
-          const currentAuto = room.presenter.shareSettings.autoApprovedEditorIds ?? [];
-          if (!currentAuto.includes(record.authorId)) {
-            room.presenter.shareSettings = {
-              ...room.presenter.shareSettings,
-              autoApprovedEditorIds: [...currentAuto, record.authorId],
-            };
-            room.presenter.syncVersion += 1;
-            if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
-          }
+        bumpCommitVersion(room, record.workspace);
+        room.commitHistory.push({
+          id: `cmt-${crypto.randomUUID().slice(0, 8)}`,
+          workspace: record.workspace,
+          authorName: record.authorName,
+          summary: record.summary,
+          createdAt: Date.now(),
+          prevStateBytes,
+        });
+        if (room.commitHistory.length > MAX_COMMIT_HISTORY) {
+          room.commitHistory.splice(0, room.commitHistory.length - MAX_COMMIT_HISTORY);
         }
+        updateAuthorAskPreference();
+        if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+
         recordAudit(
           room,
           actor.name,
           'APPROVED_FILE_CHANGE',
-          `${record.authorName}: ${record.summary}${alwaysAllow ? ' (auto-approved future commits)' : ''}`,
+          `${record.authorName}: ${record.summary}${alwaysAsk ? ' (always ask)' : alwaysAllow ? ' (auto-approve)' : ''}`,
           actor.authUserId,
           sb ?? undefined
         );
         if (authorConn) {
           sendJson(authorConn.ws, {
+            type: 'FILE_CHANGE_RESOLVED',
+            workspace: record.workspace,
+            decision: 'approve',
+            summary: record.summary,
+          });
+          sendJson(authorConn.ws, {
             type: 'HOST_NOTICE',
             level: 'info',
-            message: alwaysAllow
-              ? `${actor.name} approved your change and enabled direct commits for you.`
-              : `${actor.name} approved your change: "${record.summary}"`,
+            message: `${actor.name} approved your change: "${record.summary}"`,
           });
         }
         sendJson(ws, {
           type: 'HOST_NOTICE',
           level: 'info',
-          message: `Applied ${record.authorName}'s change to everyone's file.`,
+          message: `Approved and synced ${record.authorName}'s change to everyone.`,
         });
       } catch {
         sendJson(ws, {
@@ -1928,23 +2071,90 @@ async function handleJsonClientMessage(
         });
       }
     } else {
+      updateAuthorAskPreference();
       recordAudit(
         room,
         actor.name,
         'REJECTED_FILE_CHANGE',
-        `${record.authorName}: ${record.summary}`,
+        `${record.authorName}: ${record.summary}${alwaysAsk ? ' (always ask)' : ''}`,
         actor.authUserId,
         sb ?? undefined
       );
       if (authorConn) {
         sendJson(authorConn.ws, {
+          type: 'FILE_CHANGE_RESOLVED',
+          workspace: record.workspace,
+          decision: 'reject',
+          summary: record.summary,
+        });
+        sendJson(authorConn.ws, {
           type: 'HOST_NOTICE',
           level: 'warning',
-          message: `${actor.name} declined your proposed change: "${record.summary}"`,
+          message: `${actor.name} rejected your change: "${record.summary}"`,
         });
       }
     }
     broadcastRoomSnapshot(room);
+    return;
+  }
+
+  if (type === 'UNDO_LAST_COMMIT') {
+    if (room.status === 'ENDED') return;
+    if (!isFileController(room, actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Only the Controller can undo committed changes.',
+      });
+      return;
+    }
+    const workspace: WorkspaceTab = msg.workspace === 'doc' ? 'doc' : 'slides';
+    let idx = -1;
+    for (let i = room.commitHistory.length - 1; i >= 0; i -= 1) {
+      if (room.commitHistory[i].workspace === workspace) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx === -1) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'No committed changes available to undo.',
+      });
+      return;
+    }
+
+    const [entry] = room.commitHistory.splice(idx, 1);
+    const targetDoc = workspace === 'doc' ? room.docYdoc : room.slidesYdoc;
+    try {
+      revertYDocToSnapshot(targetDoc, workspace, entry.prevStateBytes);
+      bumpCommitVersion(room, workspace);
+      if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      recordAudit(
+        room,
+        actor.name,
+        'UNDID_FILE_CHANGE',
+        `${entry.authorName}: ${entry.summary}`,
+        actor.authUserId,
+        sb ?? undefined
+      );
+      const notice = {
+        type: 'HOST_NOTICE',
+        level: 'info',
+        message: `${actor.name} reverted the latest committed change (${entry.summary}).`,
+      };
+      for (const conn of room.connections.values()) {
+        sendJson(conn.ws, notice);
+      }
+      broadcastRoomSnapshot(room);
+    } catch {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'error',
+        message: 'Unable to revert the previous document state.',
+      });
+    }
     return;
   }
 
