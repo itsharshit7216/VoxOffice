@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { LoadingSpinner } from '@/components/ui/empty-state';
 import { updateProfilePreferences } from '@/services/api';
 import { getAudioPreferences, saveAudioPreferences } from '@/services/audioPrefs';
+import type { CameraDeviceInfo } from '@/services/cameraManager';
 import type { AudioDeviceInfo } from '@/services/voiceEngine';
 import type {
   Participant,
@@ -29,10 +30,14 @@ interface MeetingModalsProps {
   participants: Participant[];
   connStatus: string;
   micMode: string;
+  camOn: boolean;
   formattedTime: string;
   audioDevices: AudioDeviceInfo[];
   selectedDeviceId: string;
   onSelectAudioDevice: (deviceId: string) => void;
+  cameraDevices: CameraDeviceInfo[];
+  selectedCameraId: string;
+  onSelectCameraDevice: (deviceId: string) => void;
   onReportProblemSubmitted: (details: string) => void;
   onReportAbuseSubmitted: (targetName: string, reason: string) => void;
   onSettingsSaved: () => void;
@@ -87,10 +92,14 @@ export function MeetingModals({
   participants,
   connStatus,
   micMode,
+  camOn,
   formattedTime,
   audioDevices,
   selectedDeviceId,
   onSelectAudioDevice,
+  cameraDevices,
+  selectedCameraId,
+  onSelectCameraDevice,
   onReportProblemSubmitted,
   onReportAbuseSubmitted,
   onSettingsSaved,
@@ -100,6 +109,7 @@ export function MeetingModals({
   const [abuseTarget, setAbuseTarget] = useState(participants[0]?.name || 'Participant');
   const [abuseReason, setAbuseReason] = useState('');
   const [joinMuted, setJoinMuted] = useState(initialPrefs.joinMuted);
+  const [joinCameraOff, setJoinCameraOff] = useState(initialPrefs.joinCameraOff);
   const [pushToTalk, setPushToTalk] = useState(initialPrefs.pushToTalk);
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -119,7 +129,9 @@ export function MeetingModals({
     setSavingSettings(true);
     saveAudioPreferences({
       defaultMicDeviceId: selectedDeviceId,
+      defaultCameraDeviceId: selectedCameraId,
       joinMuted,
+      joinCameraOff,
       pushToTalk,
     });
     try {
@@ -323,6 +335,12 @@ export function MeetingModals({
                 <span className="font-mono font-medium text-slate-900">{micMode}</span>
               </div>
               <div className="flex justify-between">
+                <span className="text-slate-600">Camera</span>
+                <span className="font-mono font-medium text-slate-900">
+                  {camOn ? 'On' : 'Off'}
+                </span>
+              </div>
+              <div className="flex justify-between">
                 <span className="text-slate-600">Connected Users</span>
                 <span className="font-mono font-medium text-slate-900">
                   {participants.filter((p) => p.online).length} / {participants.length}
@@ -338,6 +356,7 @@ export function MeetingModals({
               <div className="font-semibold text-slate-900">Keyboard Shortcuts</div>
               <div className="text-[11px] text-slate-600">
                 <span className="font-mono font-semibold text-slate-800">M</span> Mute / Unmute ·{' '}
+                <span className="font-mono font-semibold text-slate-800">V</span> Camera On / Off ·{' '}
                 <span className="font-mono font-semibold text-slate-800">H</span> Raise Hand ·{' '}
                 <span className="font-mono font-semibold text-slate-800">Space</span> Push-to-Talk
               </div>
@@ -365,12 +384,40 @@ export function MeetingModals({
               </select>
             </div>
 
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                Camera input
+              </label>
+              <select
+                value={selectedCameraId}
+                onChange={(e) => onSelectCameraDevice(e.target.value)}
+                className="w-full rounded-lg glass-input px-2.5 py-2 text-xs text-slate-900"
+              >
+                <option value="">System default</option>
+                {cameraDevices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <label className="flex items-center justify-between gap-2 rounded-xl glass-subpanel px-3 py-2.5 cursor-pointer">
               <span>Join meetings muted by default</span>
               <input
                 type="checkbox"
                 checked={joinMuted}
                 onChange={(e) => setJoinMuted(e.target.checked)}
+                className="accent-[#7c5dfa]"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-2 rounded-xl glass-subpanel px-3 py-2.5 cursor-pointer">
+              <span>Join meetings with camera off by default</span>
+              <input
+                type="checkbox"
+                checked={joinCameraOff}
+                onChange={(e) => setJoinCameraOff(e.target.checked)}
                 className="accent-[#7c5dfa]"
               />
             </label>

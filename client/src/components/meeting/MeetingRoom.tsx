@@ -16,7 +16,13 @@ import {
   importPptxFile,
   translateSpeechText,
 } from '@/services/api';
-import { getAudioPreferences } from '@/services/audioPrefs';
+import { getAudioPreferences, saveAudioPreferences } from '@/services/audioPrefs';
+import {
+  type CameraDeviceInfo,
+  CameraManager,
+  describeCameraError,
+  listCameraDevices,
+} from '@/services/cameraManager';
 import { base64ToBytes, RoomRealtimeClient } from '@/services/roomClient';
 import { ScreenShareManager } from '@/services/screenShare';
 import { getSupabaseAccessToken, supabase } from '@/services/supabase';
@@ -51,7 +57,7 @@ import { MeetingFilesPanel } from './MeetingFilesPanel';
 import { type ActiveMeetingModal, MeetingModals } from './MeetingModals';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { SlideWorkspace } from './SlideWorkspace';
-import { UsersStageGrid } from './UsersStageGrid';
+import { LiveVideoElement, UsersStageGrid } from './UsersStageGrid';
 import { WordWorkspace } from './WordWorkspace';
 
 interface MeetingRoomProps {
@@ -125,6 +131,10 @@ export function MeetingRoom({
   );
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [cameraDevices, setCameraDevices] = useState<CameraDeviceInfo[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [localCameraStream, setLocalCameraStream] = useState<MediaStream | null>(null);
+  const [remoteCameras, setRemoteCameras] = useState<Record<string, MediaStream>>({});
   const [pttActive, setPttActive] = useState(false);
 
   const [viewLayout, setViewLayout] = useState<StageViewLayout>('auto');
@@ -163,6 +173,7 @@ export function MeetingRoom({
 
   const clientRef = useRef<RoomRealtimeClient | null>(null);
   const voiceRef = useRef<VoiceEngine | null>(null);
+  const cameraRef = useRef<CameraManager | null>(null);
   const screenRef = useRef<ScreenShareManager | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const roomRef = useRef<RoomSnapshot>(initialRoom);
@@ -309,9 +320,21 @@ export function MeetingRoom({
         }
       },
     });
+    const camera = new CameraManager(client, initialParticipantId, {
+      onLocalStream: (stream) => setLocalCameraStream(stream),
+      onRemoteStream: (userId, stream) => {
+        setRemoteCameras((prev) => {
+          const next = { ...prev };
+          if (stream) next[userId] = stream;
+          else delete next[userId];
+          return next;
+        });
+      },
+    });
 
     clientRef.current = client;
     voiceRef.current = voice;
+    cameraRef.current = camera;
     screenRef.current = screen;
 
     client.updateEvents({
@@ -330,6 +353,7 @@ export function MeetingRoom({
         voice.syncRoomState(snapshot.participants, snapshot.policies);
         const onlineIds = snapshot.participants.filter((p) => p.online).map((p) => p.id);
         voice.connectToPeers(onlineIds);
+        camera.connectToPeers(onlineIds);
       },
       onVoiceUpdate: ({ userId, isMuted, isSpeaking, audioLevel }) => {
         setRoom((prev) => {
@@ -340,6 +364,23 @@ export function MeetingRoom({
           return { ...prev, participants: updatedParticipants };
         });
       },
+      onCameraUpdate: ({ userId, isVideoOn }) => {
+        setRoom((prev) => ({
+          ...prev,
+          participants: prev.participants.map((p) =>
+            p.id === userId ? { ...p, isVideoOn } : p
+          ),
+        }));
+        if (!isVideoOn) {
+          camera.handleRemoteCameraOff(userId);
+          setRemoteCameras((prev) => {
+            if (!(userId in prev)) return prev;
+            const next = { ...prev };
+            delete next[userId];
+            return next;
+          });
+        }
+      },
       onPeerJoined: (peerId) => {
         setRoom((prev) => ({
           ...prev,
@@ -348,6 +389,7 @@ export function MeetingRoom({
           ),
         }));
         voice.handlePeerJoined(peerId);
+        void camera.handlePeerJoined(peerId);
         void screen.handlePeerJoined(peerId);
       },
       onPeerLeft: (peerId) => {
@@ -359,6 +401,7 @@ export function MeetingRoom({
                   ...p,
                   online: false,
                   isMuted: true,
+                  isVideoOn: false,
                   isSpeaking: false,
                   audioLevel: 0,
                   handRaised: false,
@@ -369,11 +412,13 @@ export function MeetingRoom({
         }));
         setPinnedUserId((prev) => (prev === peerId ? null : prev));
         voice.handlePeerLeft(peerId);
+        camera.handlePeerLeft(peerId);
         screen.handlePeerLeft(peerId);
         setRemoteShareMeta((prev) => (prev?.userId === peerId ? null : prev));
       },
       onWebRtcSignal: (fromId, sig) => {
         void voice.handleSignal(fromId, sig);
+        void camera.handleSignal(fromId, sig);
         void screen.handleSignal(fromId, sig);
       },
       onLaserPointer: (cursor) => {
@@ -472,11 +517,31 @@ export function MeetingRoom({
     if (prefs.defaultMicDeviceId) {
       setSelectedDeviceId(prefs.defaultMicDeviceId);
     }
+    if (prefs.defaultCameraDeviceId) {
+      setSelectedCameraId(prefs.defaultCameraDeviceId);
+    }
     void voice.initMicrophone(prefs.defaultMicDeviceId || undefined).then(async () => {
-      const devs = await voice.listInputDevices();
+      const [devs, cams] = await Promise.all([
+        voice.listInputDevices(),
+        listCameraDevices(),
+      ]);
       setAudioDevices(devs);
+      setCameraDevices(cams);
       if (!prefs.joinMuted) {
         voice.setMuted(false);
+      }
+      if (!prefs.joinCameraOff) {
+        const peerIds = roomRef.current.participants
+          .filter((p) => p.online && p.id !== initialParticipantId)
+          .map((p) => p.id);
+        camera
+          .startCamera(peerIds, prefs.defaultCameraDeviceId || undefined)
+          .then(async () => {
+            setCameraDevices(await listCameraDevices());
+          })
+          .catch((err) => {
+            pushNotice('warning', describeCameraError(err).message);
+          });
       }
     });
 
@@ -488,10 +553,12 @@ export function MeetingRoom({
     return () => {
       window.removeEventListener('pagehide', handlePageHide);
       screen.destroy();
+      camera.destroy();
       voice.destroy();
       client.destroy();
       clientRef.current = null;
       voiceRef.current = null;
+      cameraRef.current = null;
       screenRef.current = null;
     };
   }, [token, initialParticipantId, pushNotice, appendIncomingCaption]);
@@ -675,6 +742,26 @@ export function MeetingRoom({
     voiceRef.current.setMuted(!voiceRef.current.isMuted());
   }, []);
 
+  const toggleCam = useCallback(() => {
+    const cam = cameraRef.current;
+    if (!cam) return;
+    if (cam.isActive()) {
+      cam.stopCamera();
+      return;
+    }
+    const peerIds = roomRef.current.participants
+      .filter((p) => p.online && p.id !== selfId)
+      .map((p) => p.id);
+    void cam
+      .startCamera(peerIds, selectedCameraId || undefined)
+      .then(async () => {
+        setCameraDevices(await listCameraDevices());
+      })
+      .catch((err) => {
+        pushNotice('warning', describeCameraError(err).message);
+      });
+  }, [selfId, selectedCameraId, pushNotice]);
+
   const toggleHand = useCallback(() => {
     clientRef.current?.sendRaiseHand(!self.handRaised);
   }, [self.handRaised]);
@@ -696,6 +783,9 @@ export function MeetingRoom({
       if (e.code === 'KeyM' && !e.repeat) {
         e.preventDefault();
         toggleMic();
+      } else if (e.code === 'KeyV' && !e.repeat) {
+        e.preventDefault();
+        toggleCam();
       } else if (e.code === 'KeyH' && !e.repeat) {
         e.preventDefault();
         toggleHand();
@@ -724,7 +814,7 @@ export function MeetingRoom({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [toggleMic, toggleHand, pttActive]);
+  }, [toggleMic, toggleCam, toggleHand, pttActive]);
 
   const presenterParticipant = room.participants.find(
     (p) => p.id === room.presenter.presenterId
@@ -881,6 +971,20 @@ export function MeetingRoom({
     [room.participants, selfId]
   );
 
+  const cameraStreams = useMemo<Record<string, MediaStream>>(() => {
+    const map: Record<string, MediaStream> = { ...remoteCameras };
+    if (localCameraStream) map[selfId] = localCameraStream;
+    return map;
+  }, [remoteCameras, localCameraStream, selfId]);
+
+  const activeCameraTiles = useMemo(
+    () =>
+      activeParticipants.filter(
+        (p) => cameraStreams[p.id]?.getVideoTracks().some((t) => t.readyState === 'live')
+      ),
+    [activeParticipants, cameraStreams]
+  );
+
   const pendingCount =
     room.waitingRoom.length + activeParticipants.filter((p) => p.handRaised).length;
   const client = clientRef.current;
@@ -918,6 +1022,7 @@ export function MeetingRoom({
               presenterId={room.presenter.presenterId}
               layout={viewLayout}
               pinnedUserId={pinnedUserId}
+              cameraStreams={cameraStreams}
               onTogglePin={(uid) => setPinnedUserId((prev) => (prev === uid ? null : uid))}
             />
           )}
@@ -1139,11 +1244,48 @@ export function MeetingRoom({
             </div>
           )}
 
+          {/* Compact Floating Camera Strip while collaborating on Word / PPT / Screen */}
+          {stageMode !== 'users' && activeCameraTiles.length > 0 && !isPipOpen && (
+            <div
+              aria-label="Active cameras"
+              className={`no-print fixed bottom-20 z-30 flex items-center gap-2 overflow-x-auto no-scrollbar transition-all ${
+                drawerOpen
+                  ? 'right-[21rem] max-w-[calc(100vw-22rem)]'
+                  : 'right-4 max-w-[calc(100vw-2rem)]'
+              }`}
+            >
+              {activeCameraTiles.slice(0, 4).map((p) => {
+                const stream = cameraStreams[p.id];
+                if (!stream) return null;
+                return (
+                  <div
+                    key={p.id}
+                    className="relative w-32 sm:w-36 aspect-video rounded-xl overflow-hidden border border-white/50 shadow-lg bg-slate-900 shrink-0"
+                  >
+                    <LiveVideoElement
+                      stream={stream}
+                      mirror={p.id === selfId}
+                      className="w-full h-full object-cover"
+                    />
+                    <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between text-[10px] text-white font-medium drop-shadow">
+                      <span className="truncate bg-slate-950/55 px-1.5 py-0.5 rounded">
+                        {p.name}
+                        {p.id === selfId ? ' (You)' : ''}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Picture-in-Picture Floating Mini Card */}
           {isPipOpen && (
             <aside
               aria-label="Picture-in-picture window"
-              className="no-print fixed bottom-20 right-4 z-40 w-64 rounded-2xl glass-panel p-3 space-y-2.5 shadow-xl"
+              className={`no-print fixed bottom-20 z-40 w-64 rounded-2xl glass-panel p-3 space-y-2.5 shadow-xl transition-all ${
+                drawerOpen ? 'right-[21rem]' : 'right-4'
+              }`}
             >
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold text-slate-800">
@@ -1158,6 +1300,15 @@ export function MeetingRoom({
                   <X className="h-3 w-3" />
                 </button>
               </div>
+              {cameraStreams[pipFeaturedParticipant.id] && (
+                <div className="w-full aspect-video rounded-xl overflow-hidden border border-white/40 bg-slate-900">
+                  <LiveVideoElement
+                    stream={cameraStreams[pipFeaturedParticipant.id]}
+                    mirror={pipFeaturedParticipant.id === selfId}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              )}
               <div className="rounded-xl glass-subpanel p-3 flex items-center gap-3">
                 <div
                   className="h-10 w-10 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0"
@@ -1301,6 +1452,7 @@ export function MeetingRoom({
         <MeetingBottomBar
           formattedTime={formattedTime}
           micMuted={micMuted}
+          camOn={Boolean(localCameraStream)}
           canSpeak={canSpeak}
           canUseTools={canUseTools}
           pttActive={pttActive}
@@ -1323,6 +1475,7 @@ export function MeetingRoom({
           pendingCount={pendingCount}
           isController={isController}
           onToggleMic={toggleMic}
+          onToggleCam={toggleCam}
           onToggleHand={toggleHand}
           onSendReaction={(emoji) => clientRef.current?.sendReaction(emoji)}
           onSelectStageTool={switchStageTool}
@@ -1359,12 +1512,27 @@ export function MeetingRoom({
         participants={activeParticipants}
         connStatus={connStatus}
         micMode={micMode}
+        camOn={Boolean(localCameraStream)}
         formattedTime={formattedTime}
         audioDevices={audioDevices}
         selectedDeviceId={selectedDeviceId}
         onSelectAudioDevice={(deviceId) => {
           setSelectedDeviceId(deviceId);
           void voiceRef.current?.initMicrophone(deviceId || undefined);
+        }}
+        cameraDevices={cameraDevices}
+        selectedCameraId={selectedCameraId}
+        onSelectCameraDevice={(deviceId) => {
+          setSelectedCameraId(deviceId);
+          saveAudioPreferences({ defaultCameraDeviceId: deviceId });
+          if (cameraRef.current?.isActive()) {
+            const peerIds = roomRef.current.participants
+              .filter((p) => p.online && p.id !== selfId)
+              .map((p) => p.id);
+            void cameraRef.current.switchDevice(deviceId, peerIds).catch((err) => {
+              pushNotice('warning', describeCameraError(err).message);
+            });
+          }
         }}
         onReportProblemSubmitted={() => pushNotice('info', 'Problem report submitted. Thank you.')}
         onReportAbuseSubmitted={(targetName, reason) => {

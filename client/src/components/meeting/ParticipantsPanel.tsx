@@ -11,6 +11,7 @@ import {
   UserMinus,
   UserPlus,
   Users,
+  Video,
   Wrench,
 } from 'lucide-react';
 import { EmptyState } from '@/components/ui/empty-state';
@@ -137,6 +138,12 @@ export function ParticipantsPanel({
                   <span className="text-[10px] font-mono px-1.5 py-0.5 rounded glass-input text-slate-700">
                     {p.role}
                   </span>
+                  {p.isVideoOn && (
+                    <Video
+                      className="h-3.5 w-3.5 text-emerald-600"
+                      aria-label="Camera on"
+                    />
+                  )}
                   {p.isMuted || p.forceMuted ? (
                     <MicOff
                       className={`h-3.5 w-3.5 ${

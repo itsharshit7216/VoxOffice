@@ -327,7 +327,7 @@ export class VoiceEngine {
       sdp?: RTCSessionDescriptionInit;
       candidate?: RTCIceCandidateInit;
     };
-    if (signal?.channel === 'screen') return;
+    if (signal?.channel === 'screen' || signal?.channel === 'camera') return;
 
     let entry = this.peers.get(fromUserId);
     if (!entry) {

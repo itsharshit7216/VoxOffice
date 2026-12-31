@@ -53,6 +53,7 @@ export interface RoomClientEvents {
     isSpeaking: boolean;
     audioLevel: number;
   }) => void;
+  onCameraUpdate?: (payload: { userId: string; isVideoOn: boolean }) => void;
   onPeerJoined?: (userId: string) => void;
   onPeerLeft?: (userId: string) => void;
   onWebRtcSignal?: (fromUserId: string, signal: unknown) => void;
@@ -334,6 +335,11 @@ export class RoomRealtimeClient {
         isSpeaking: Boolean(msg.isSpeaking),
         audioLevel: Number(msg.audioLevel ?? 0),
       });
+    } else if (type === 'PARTICIPANT_CAMERA') {
+      this.events.onCameraUpdate?.({
+        userId: String(msg.userId),
+        isVideoOn: Boolean(msg.isVideoOn),
+      });
     } else if (type === 'PEER_JOINED') {
       this.events.onPeerJoined?.(String(msg.userId));
     } else if (type === 'PEER_LEFT') {
@@ -428,6 +434,10 @@ export class RoomRealtimeClient {
 
   public sendVoiceState(isMuted: boolean, isSpeaking: boolean, audioLevel: number): void {
     this.sendJson({ type: 'VOICE_STATE', isMuted, isSpeaking, audioLevel });
+  }
+
+  public sendCameraState(isVideoOn: boolean): void {
+    this.sendJson({ type: 'CAMERA_STATE', isVideoOn });
   }
 
   public sendRaiseHand(raised: boolean): void {

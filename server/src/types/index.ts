@@ -110,6 +110,7 @@ export interface Participant {
   canSpeak: boolean;
   forceMuted: boolean;
   isMuted: boolean;
+  isVideoOn?: boolean;
   isSpeaking: boolean;
   audioLevel: number;
   handRaised: boolean;

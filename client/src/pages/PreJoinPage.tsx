@@ -8,6 +8,8 @@ import {
   Pencil,
   Shield,
   UserPlus,
+  Video,
+  VideoOff,
   Volume2,
   VolumeX,
   X,
@@ -19,6 +21,11 @@ import { AddPeopleDialog } from '@/components/meeting/AddPeopleDialog';
 import { MicErrorBanner } from '@/components/meeting/MicErrorBanner';
 import { updateProfilePreferences, updateRoomPreJoin } from '@/services/api';
 import { getAudioPreferences, saveAudioPreferences } from '@/services/audioPrefs';
+import {
+  acquireCameraStream,
+  describeCameraError,
+  listCameraDevices,
+} from '@/services/cameraManager';
 import {
   acquireMicrophoneStream,
   describeMicrophoneError,
@@ -137,18 +144,22 @@ export function PreJoinPage({
   const [joinedAsError, setJoinedAsError] = useState<string | null>(null);
 
   const [micEnabled, setMicEnabled] = useState(!initialPrefs.joinMuted);
+  const [camEnabled, setCamEnabled] = useState(!initialPrefs.joinCameraOff);
   const [soundEnabled, setSoundEnabled] = useState(initialPrefs.soundEnabled);
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
   const [micDevices, setMicDevices] = useState<DeviceOption[]>([]);
   const [speakerDevices, setSpeakerDevices] = useState<DeviceOption[]>([]);
+  const [cameraDevices, setCameraDevices] = useState<DeviceOption[]>([]);
   const [loadingDevices, setLoadingDevices] = useState(true);
   const [selectedMicId, setSelectedMicId] = useState(initialPrefs.defaultMicDeviceId);
   const [selectedSpeakerId, setSelectedSpeakerId] = useState(
     initialPrefs.defaultSpeakerDeviceId
   );
+  const [selectedCameraId, setSelectedCameraId] = useState(initialPrefs.defaultCameraDeviceId);
 
   const [micLevel, setMicLevel] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
+  const [camError, setCamError] = useState<string | null>(null);
   const [testingSound, setTestingSound] = useState(false);
   const [soundStatus, setSoundStatus] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -156,10 +167,22 @@ export function PreJoinPage({
   const [submitting, setSubmitting] = useState(false);
 
   const streamRef = useRef<MediaStream | null>(null);
+  const camStreamRef = useRef<MediaStream | null>(null);
+  const camVideoRef = useRef<HTMLVideoElement | null>(null);
   const timerRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
   const meetingUrl = `${window.location.origin}/room/${room.code}`;
+
+  const stopCamPreview = useCallback(() => {
+    if (camStreamRef.current) {
+      camStreamRef.current.getTracks().forEach((t) => t.stop());
+      camStreamRef.current = null;
+    }
+    if (camVideoRef.current) {
+      camVideoRef.current.srcObject = null;
+    }
+  }, []);
 
   const stopMicPreview = useCallback(() => {
     if (timerRef.current !== null) {
@@ -179,13 +202,41 @@ export function PreJoinPage({
 
   const refreshDevices = useCallback(async () => {
     try {
-      const { inputs, outputs } = await listAudioDevices();
+      const [{ inputs, outputs }, cams] = await Promise.all([
+        listAudioDevices(),
+        listCameraDevices(),
+      ]);
       setMicDevices(inputs);
       setSpeakerDevices(outputs);
+      setCameraDevices(cams);
     } finally {
       setLoadingDevices(false);
     }
   }, []);
+
+  const startCamPreview = useCallback(
+    async (deviceId: string) => {
+      stopCamPreview();
+      setCamError(null);
+      try {
+        const { stream, usedFallbackDefault } = await acquireCameraStream(deviceId);
+        if (usedFallbackDefault) {
+          setSelectedCameraId('');
+          saveAudioPreferences({ defaultCameraDeviceId: '' });
+        }
+        camStreamRef.current = stream;
+        if (camVideoRef.current) {
+          camVideoRef.current.srcObject = stream;
+        }
+        await refreshDevices();
+      } catch (err) {
+        const detail = describeCameraError(err);
+        setCamEnabled(false);
+        setCamError(detail.message);
+      }
+    },
+    [refreshDevices, stopCamPreview]
+  );
 
   const startMicPreview = useCallback(
     async (deviceId: string) => {
@@ -251,8 +302,9 @@ export function PreJoinPage({
     return () => {
       if (permStatus) permStatus.onchange = null;
       stopMicPreview();
+      stopCamPreview();
     };
-  }, [refreshDevices, stopMicPreview]);
+  }, [refreshDevices, stopMicPreview, stopCamPreview]);
 
   useEffect(() => {
     if (micEnabled) {
@@ -261,6 +313,14 @@ export function PreJoinPage({
       stopMicPreview();
     }
   }, [micEnabled, selectedMicId, startMicPreview, stopMicPreview]);
+
+  useEffect(() => {
+    if (camEnabled) {
+      void startCamPreview(selectedCameraId);
+    } else {
+      stopCamPreview();
+    }
+  }, [camEnabled, selectedCameraId, startCamPreview, stopCamPreview]);
 
   const handleRequestMicPermission = async () => {
     setMicEnabled(true);
@@ -354,11 +414,14 @@ export function PreJoinPage({
 
     setSubmitting(true);
     stopMicPreview();
+    stopCamPreview();
 
     const prefs = {
       defaultMicDeviceId: selectedMicId,
       defaultSpeakerDeviceId: selectedSpeakerId,
+      defaultCameraDeviceId: selectedCameraId,
       joinMuted: !micEnabled,
+      joinCameraOff: !camEnabled,
       soundEnabled,
       pushToTalk: initialPrefs.pushToTalk,
     };
@@ -403,6 +466,7 @@ export function PreJoinPage({
 
   const handleCancel = () => {
     stopMicPreview();
+    stopCamPreview();
     onCancel();
   };
 
@@ -436,7 +500,7 @@ export function PreJoinPage({
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-sm font-semibold text-slate-900">Audio &amp; Device Check</h1>
+                  <h1 className="text-sm font-semibold text-slate-900">Audio, Video &amp; Device Check</h1>
                   <p className="text-xs text-slate-600 mt-0.5">{meetingTitle.trim() || room.title}</p>
                 </div>
                 <span
@@ -461,17 +525,29 @@ export function PreJoinPage({
                 </span>
               </div>
 
-              {/* Voice Check Stage */}
-              <div className="rounded-xl glass-subpanel p-5 flex flex-col items-center justify-center gap-4 min-h-[168px]">
-                <div
-                  className={`h-16 w-16 rounded-full border flex items-center justify-center text-lg font-semibold transition-all ${
-                    micEnabled && micLevel > 8
-                      ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-900 shadow-[0_0_0_4px_rgba(16,185,129,0.16)]'
-                      : 'glass-panel text-slate-900'
-                  }`}
-                >
-                  {((editingJoinedAs ? draftDisplayName : displayName).trim()[0] || userEmail[0] || 'V').toUpperCase()}
-                </div>
+              {/* Voice & Video Check Stage */}
+              <div className="rounded-xl glass-subpanel p-5 flex flex-col items-center justify-center gap-4 min-h-[210px] relative overflow-hidden">
+                {camEnabled ? (
+                  <div className="relative w-full max-w-sm aspect-video rounded-xl overflow-hidden bg-slate-900/80 border border-white/40 shadow-md">
+                    <video
+                      ref={camVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="w-full h-full object-cover -scale-x-100"
+                    />
+                  </div>
+                ) : (
+                  <div
+                    className={`h-16 w-16 rounded-full border flex items-center justify-center text-lg font-semibold transition-all ${
+                      micEnabled && micLevel > 8
+                        ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-900 shadow-[0_0_0_4px_rgba(16,185,129,0.16)]'
+                        : 'glass-panel text-slate-900'
+                    }`}
+                  >
+                    {((editingJoinedAs ? draftDisplayName : displayName).trim()[0] || userEmail[0] || 'V').toUpperCase()}
+                  </div>
+                )}
 
                 {/* Live mic level bar */}
                 <div className="w-full max-w-xs space-y-1.5">
@@ -491,7 +567,7 @@ export function PreJoinPage({
                 </div>
 
                 {/* Quick Enable/Disable Pills */}
-                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"
                     aria-pressed={micEnabled}
@@ -502,14 +578,28 @@ export function PreJoinPage({
                         setMicEnabled((prev) => !prev);
                       }
                     }}
-                    className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition ${
                       micEnabled
                         ? 'glass-btn-secondary text-slate-900'
                         : 'border-rose-500/40 bg-rose-500/15 text-rose-800 hover:bg-rose-500/25 backdrop-blur-md'
                     }`}
                   >
                     {micEnabled ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
-                    <span>Microphone: {micEnabled ? 'Enabled' : 'Disabled'}</span>
+                    <span>Mic: {micEnabled ? 'On' : 'Off'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-pressed={camEnabled}
+                    onClick={() => setCamEnabled((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+                      camEnabled
+                        ? 'bg-emerald-600/90 border-emerald-400/60 text-white'
+                        : 'border-rose-500/40 bg-rose-500/15 text-rose-800 hover:bg-rose-500/25 backdrop-blur-md'
+                    }`}
+                  >
+                    {camEnabled ? <Video className="h-3.5 w-3.5" /> : <VideoOff className="h-3.5 w-3.5" />}
+                    <span>Camera: {camEnabled ? 'On' : 'Off'}</span>
                   </button>
 
                   <button
@@ -519,7 +609,7 @@ export function PreJoinPage({
                       setSoundEnabled((prev) => !prev);
                       setSoundStatus(null);
                     }}
-                    className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition ${
                       soundEnabled
                         ? 'glass-btn-secondary text-slate-900'
                         : 'border-amber-500/40 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 backdrop-blur-md'
@@ -530,7 +620,7 @@ export function PreJoinPage({
                     ) : (
                       <VolumeX className="h-3.5 w-3.5" />
                     )}
-                    <span>Headphones / Audio: {soundEnabled ? 'Enabled' : 'Disabled'}</span>
+                    <span>Audio: {soundEnabled ? 'On' : 'Off'}</span>
                   </button>
                 </div>
               </div>
@@ -541,9 +631,14 @@ export function PreJoinPage({
                   onRetry={() => void handleRequestMicPermission()}
                 />
               )}
+              {camError && (
+                <div className="rounded-xl border border-amber-400/45 bg-amber-500/12 px-3 py-2 text-xs text-amber-950">
+                  {camError}
+                </div>
+              )}
 
               {/* Device selectors & Test sound button */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="space-y-1.5">
                   <label htmlFor="prejoin-mic-select" className="block text-[11px] font-medium text-slate-700">
                     Microphone input
@@ -581,6 +676,28 @@ export function PreJoinPage({
                       {loadingDevices ? 'Detecting speakers...' : 'System default'}
                     </option>
                     {speakerDevices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="prejoin-cam-select" className="block text-[11px] font-medium text-slate-700">
+                    Camera
+                  </label>
+                  <select
+                    id="prejoin-cam-select"
+                    value={selectedCameraId}
+                    disabled={loadingDevices}
+                    onChange={(e) => setSelectedCameraId(e.target.value)}
+                    className="w-full rounded-lg glass-input px-3 py-2 text-xs text-slate-900 disabled:opacity-60 transition"
+                  >
+                    <option value="">
+                      {loadingDevices ? 'Detecting cameras...' : 'System default'}
+                    </option>
+                    {cameraDevices.map((d) => (
                       <option key={d.deviceId} value={d.deviceId}>
                         {d.label}
                       </option>

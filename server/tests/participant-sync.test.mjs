@@ -141,6 +141,7 @@ describe('Participant DB merge and cross-instance presence sync', () => {
       role: 'EDITOR',
       online: true,
       isMuted: false,
+      isVideoOn: true,
       isSpeaking: true,
       audioLevel: 48,
       handRaised: true,
@@ -155,6 +156,7 @@ describe('Participant DB merge and cross-instance presence sync', () => {
     assert.equal(room.remoteOnline.has('usr-guest'), false);
     assert.equal(departed.online, false);
     assert.equal(departed.isMuted, true);
+    assert.equal(departed.isVideoOn, false);
     assert.equal(departed.isSpeaking, false);
     assert.equal(departed.handRaised, false);
 

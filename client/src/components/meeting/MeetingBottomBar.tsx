@@ -27,6 +27,8 @@ import {
   Smile,
   Sparkles,
   Users,
+  Video,
+  VideoOff,
   Volume2,
   Wrench,
 } from 'lucide-react';
@@ -68,6 +70,7 @@ export const TARGET_LANGUAGES = [
 interface MeetingBottomBarProps {
   formattedTime: string;
   micMuted: boolean;
+  camOn: boolean;
   canSpeak: boolean;
   canUseTools: boolean;
   pttActive: boolean;
@@ -90,6 +93,7 @@ interface MeetingBottomBarProps {
   pendingCount: number;
   isController: boolean;
   onToggleMic: () => void;
+  onToggleCam: () => void;
   onToggleHand: () => void;
   onSendReaction: (emoji: string) => void;
   onSelectStageTool: (mode: 'users' | 'doc' | 'slides') => void;
@@ -108,6 +112,7 @@ interface MeetingBottomBarProps {
 export function MeetingBottomBar({
   formattedTime,
   micMuted,
+  camOn,
   canSpeak,
   canUseTools,
   pttActive,
@@ -130,6 +135,7 @@ export function MeetingBottomBar({
   pendingCount,
   isController,
   onToggleMic,
+  onToggleCam,
   onToggleHand,
   onSendReaction,
   onSelectStageTool,
@@ -224,6 +230,22 @@ export function MeetingBottomBar({
             <span className="hidden sm:inline">
               {micMuted ? (canSpeak ? 'Unmute' : 'Locked') : pttActive ? 'PTT' : 'Mute'}
             </span>
+          </button>
+
+          {/* Camera On / Off */}
+          <button
+            type="button"
+            onClick={onToggleCam}
+            title={camOn ? 'Turn off camera (V)' : 'Turn on camera (V)'}
+            aria-label={camOn ? 'Turn off camera' : 'Turn on camera'}
+            className={`h-10 px-3.5 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition ${
+              camOn
+                ? 'bg-emerald-600/90 hover:bg-emerald-600 border-emerald-400/60 text-white shadow-sm'
+                : 'glass-btn-secondary text-slate-900 hover:bg-white/30'
+            }`}
+          >
+            {camOn ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
+            <span className="hidden sm:inline">{camOn ? 'Stop video' : 'Start video'}</span>
           </button>
 
           {/* Hand Raise */}

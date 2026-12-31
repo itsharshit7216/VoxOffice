@@ -353,6 +353,7 @@ function sanitizeRemoteParticipant(roomId: string, raw: unknown): Participant | 
     canSpeak: Boolean(obj.canSpeak),
     forceMuted: Boolean(obj.forceMuted),
     isMuted: obj.isMuted !== undefined ? Boolean(obj.isMuted) : true,
+    isVideoOn: Boolean(obj.isVideoOn),
     isSpeaking: Boolean(obj.isSpeaking),
     audioLevel: Number.isFinite(Number(obj.audioLevel)) ? Number(obj.audioLevel) : 0,
     handRaised: Boolean(obj.handRaised),
@@ -484,6 +485,7 @@ export function applyRemotePresenceEvent(
         existing.isSpeaking = false;
         existing.audioLevel = 0;
         existing.isMuted = true;
+        existing.isVideoOn = false;
         existing.handRaised = false;
         existing.handRaisedAt = null;
       }
@@ -520,6 +522,7 @@ export function markParticipantOffline(
     current.isSpeaking = false;
     current.audioLevel = 0;
     current.isMuted = true;
+    current.isVideoOn = false;
     current.handRaised = false;
     current.handRaisedAt = null;
   }
@@ -2469,6 +2472,24 @@ async function handleJsonClientMessage(
         isSpeaking: actor.isSpeaking,
         audioLevel: actor.audioLevel,
       },
+    });
+    return;
+  }
+
+  if (type === 'CAMERA_STATE') {
+    if (room.status === 'ENDED') return;
+    actor.isVideoOn = Boolean(msg.isVideoOn);
+    const payload = {
+      type: 'PARTICIPANT_CAMERA',
+      userId: actor.id,
+      isVideoOn: actor.isVideoOn,
+    };
+    for (const other of room.connections.values()) {
+      sendJson(other.ws, payload);
+    }
+    void publishRoomEvent(room.id, {
+      eventType: 'BROADCAST_JSON',
+      payload,
     });
     return;
   }

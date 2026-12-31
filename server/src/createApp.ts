@@ -40,7 +40,7 @@ export function configureApp(app: express.Express): express.Express {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=()');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(), payment=()');
     next();
   });
 
