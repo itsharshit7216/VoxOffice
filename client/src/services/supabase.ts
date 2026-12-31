@@ -8,7 +8,36 @@ if (!supabaseUrl || !supabasePublishableKey) {
   throw new Error('Missing VITE_SUPABASE_URL or VITE_SUPABASE_PUBLISHABLE_KEY in root .env');
 }
 
-export const supabase = createClient<Database>(supabaseUrl, supabasePublishableKey);
+const TAB_ID_STORAGE_KEY = 'voxboard_auth_tab_id';
+
+function getPerTabAuthStorageKey(): string {
+  if (typeof window === 'undefined') return 'voxboard-auth-ssr';
+  try {
+    let tabId = window.sessionStorage.getItem(TAB_ID_STORAGE_KEY);
+    if (!tabId) {
+      tabId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      window.sessionStorage.setItem(TAB_ID_STORAGE_KEY, tabId);
+    }
+    return `voxboard-auth-${tabId}`;
+  } catch {
+    return 'voxboard-auth-fallback';
+  }
+}
+
+export const supabase = createClient<Database>(supabaseUrl, supabasePublishableKey, {
+  auth: {
+    // Isolate sessions per tab (storage + BroadcastChannel key) so logging into one tab
+    // never overwrites or mirrors into another tab's signed-in account.
+    storage: typeof window !== 'undefined' ? window.sessionStorage : undefined,
+    storageKey: getPerTabAuthStorageKey(),
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+  },
+});
 
 supabase.auth.onAuthStateChange((_event, session) => {
   void supabase.realtime.setAuth(session?.access_token ?? '');
