@@ -40,6 +40,7 @@ export interface SharedFileEditSettings {
 
 export interface PendingFileChangeMeta {
   id: string;
+  fileId?: string;
   workspace: WorkspaceTab;
   authorId: string;
   authorName: string;
@@ -51,10 +52,27 @@ export interface PendingFileChangeMeta {
 
 export interface CommitHistoryMeta {
   id: string;
+  fileId?: string;
   workspace: WorkspaceTab;
   authorName: string;
   summary: string;
   createdAt: number;
+}
+
+export interface MeetingFileMeta {
+  id: string;
+  roomId: string;
+  workspace: WorkspaceTab;
+  title: string;
+  ownerId: string;
+  ownerAuthUserId: string;
+  ownerName: string;
+  controllerId: string | null;
+  controllerAuthUserId: string | null;
+  controllerName: string | null;
+  shareSettings: SharedFileEditSettings;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface FileControllerInfo {
@@ -74,6 +92,8 @@ export interface PresenterState {
   controllerName?: string;
   fileControllers?: Partial<Record<WorkspaceTab, FileControllerInfo>>;
   fileShareSettings?: Partial<Record<WorkspaceTab, SharedFileEditSettings>>;
+  activeDocFileId?: string;
+  activeSlidesFileId?: string;
   docCommitVersion?: number;
   slidesCommitVersion?: number;
   shareSettings?: SharedFileEditSettings;
@@ -128,6 +148,16 @@ export interface AuditEntry {
   createdAt: number;
 }
 
+export interface SlideTableCellStyle {
+  bgColor?: string;
+  color?: string;
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right';
+  vAlign?: 'top' | 'middle' | 'bottom';
+  fontSize?: number;
+}
+
 export interface SlideElement {
   id: string;
   type: 'heading' | 'text' | 'rect' | 'circle' | 'callout' | 'line' | 'image' | 'table';
@@ -137,12 +167,23 @@ export interface SlideElement {
   h: number;
   text?: string;
   rows?: string[][];
+  tableColWidths?: number[];
+  tableCellStyles?: SlideTableCellStyle[][];
   fontSize?: number;
   fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  textDecoration?: 'none' | 'underline';
+  fontFamily?: string;
   textAlign?: 'left' | 'center' | 'right';
+  verticalAlign?: 'top' | 'middle' | 'bottom';
+  lineHeight?: number;
+  padding?: [number, number, number, number];
   color?: string;
   bgColor?: string;
   borderColor?: string;
+  borderWidth?: number;
+  borderRadius?: number;
+  rotation?: number;
   src?: string;
   zIndex: number;
 }
@@ -152,6 +193,7 @@ export interface SlideData {
   title: string;
   background: string;
   notes: string;
+  transition?: 'none' | 'fade' | 'slide' | 'zoom';
   elements: SlideElement[];
 }
 
@@ -174,6 +216,7 @@ export interface RoomSnapshot {
   auditLogs: AuditEntry[];
   pendingFileChanges?: PendingFileChangeMeta[];
   commitHistory?: CommitHistoryMeta[];
+  meetingFiles?: MeetingFileMeta[];
 }
 
 export interface HostPreset {

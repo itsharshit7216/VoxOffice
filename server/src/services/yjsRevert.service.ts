@@ -67,7 +67,8 @@ function cloneYValue(value: unknown): unknown {
 export function revertYDocToSnapshot(
   targetDoc: Y.Doc,
   workspace: WorkspaceTab,
-  prevStateBytes: Uint8Array
+  prevStateBytes: Uint8Array,
+  origin = 'undo'
 ): void {
   const restored = new Y.Doc();
   try {
@@ -108,7 +109,7 @@ export function revertYDocToSnapshot(
           dstOrder.push(ids);
         }
       }
-    }, 'undo');
+    }, origin);
   } finally {
     restored.destroy();
   }

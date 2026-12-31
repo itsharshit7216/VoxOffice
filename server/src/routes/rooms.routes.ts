@@ -1,3 +1,4 @@
+import * as Y from 'yjs';
 import { type Request, Router } from 'express';
 import multer from 'multer';
 import { env } from '../config/env.js';
@@ -28,10 +29,13 @@ import {
   createMeetingRoom,
   effectiveCanEditDoc,
   effectiveCanEditSlides,
+  effectiveCanUseTools,
   flushRoomYDocs,
   getOrLoadRoomByCode,
+  isHostOrCoHost,
   joinMeetingRoom,
   recordAudit,
+  registerImportedMeetingFile,
   syncRoomParticipantsFromDb,
   updatePreJoinDetails,
   verifySessionToken,
@@ -283,7 +287,12 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
       await syncRoomParticipantsFromDb(room, sb, { force: true });
       actor = room.participants.get(payload.userId);
     }
-    if (!actor || !effectiveCanEditDoc(room, actor)) {
+    if (
+      !actor ||
+      room.status === 'ENDED' ||
+      !effectiveCanUseTools(room, actor) ||
+      (room.policies.docLocked && !isHostOrCoHost(actor.role))
+    ) {
       res.status(403).json({ error: 'Word editing is locked or restricted.' });
       return;
     }
@@ -292,8 +301,18 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
       return;
     }
     assertValidZipBuffer(req.file.buffer);
+    const prevStateBytes = Y.encodeStateAsUpdate(room.docYdoc);
     const result = await importDocxToYDoc(req.file.buffer, room.docYdoc);
     const docUpdateBase64 = Buffer.from(result.updateBytes).toString('base64');
+    const savedFile = await registerImportedMeetingFile({
+      room,
+      workspace: 'doc',
+      actor,
+      fileName: req.file.originalname,
+      prevStateBytes,
+      newStateBytes: result.updateBytes,
+      sb: sb ?? undefined,
+    });
     await flushRoomYDocs(room, sb ?? undefined);
     void publishRoomEvent(room.id, {
       eventType: 'DOC_YJS_UPDATE',
@@ -308,7 +327,13 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
       sb ?? undefined
     );
     broadcastRoomSnapshot(room);
-    res.json({ ok: true, blocksCount: result.blocksCount, docUpdateBase64 });
+    res.json({
+      ok: true,
+      blocksCount: result.blocksCount,
+      docUpdateBase64,
+      fileId: savedFile.id,
+      fileTitle: savedFile.title,
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Import failed' });
   }
@@ -341,7 +366,12 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
       await syncRoomParticipantsFromDb(room, sb, { force: true });
       actor = room.participants.get(payload.userId);
     }
-    if (!actor || !effectiveCanEditSlides(room, actor)) {
+    if (
+      !actor ||
+      room.status === 'ENDED' ||
+      !effectiveCanUseTools(room, actor) ||
+      (room.policies.slidesLocked && !isHostOrCoHost(actor.role))
+    ) {
       res.status(403).json({ error: 'Slide editing is locked or restricted.' });
       return;
     }
@@ -350,8 +380,23 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
       return;
     }
     assertValidZipBuffer(req.file.buffer);
+    const prevStateBytes = Y.encodeStateAsUpdate(room.slidesYdoc);
     const result = await importPptxToYDoc(req.file.buffer, room.slidesYdoc);
+    const slidesUpdateBase64 = Buffer.from(result.updateBytes).toString('base64');
+    const savedFile = await registerImportedMeetingFile({
+      room,
+      workspace: 'slides',
+      actor,
+      fileName: req.file.originalname,
+      prevStateBytes,
+      newStateBytes: result.updateBytes,
+      sb: sb ?? undefined,
+    });
     await flushRoomYDocs(room, sb ?? undefined);
+    void publishRoomEvent(room.id, {
+      eventType: 'SLIDES_YJS_UPDATE',
+      updateBase64: slidesUpdateBase64,
+    });
     recordAudit(
       room,
       actor.name,
@@ -361,7 +406,13 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
       sb ?? undefined
     );
     broadcastRoomSnapshot(room);
-    res.json({ ok: true, ...result });
+    res.json({
+      ok: true,
+      slidesCount: result.slidesCount,
+      slidesUpdateBase64,
+      fileId: savedFile.id,
+      fileTitle: savedFile.title,
+    });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Import failed' });
   }

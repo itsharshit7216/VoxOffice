@@ -26,6 +26,8 @@ import {
   roomSnapshotCacheKey,
 } from './redisCache.service.js';
 import {
+  type DbMeetingFileRecord,
+  deleteMeetingFileById,
   deleteParticipant,
   getRoomByCode,
   getRoomById,
@@ -35,6 +37,7 @@ import {
   insertRoom,
   loadAuditLogs,
   loadChatMessages,
+  loadMeetingFiles,
   loadParticipantsForRoom,
   loadYjsSnapshot,
   saveYjsSnapshot,
@@ -42,6 +45,7 @@ import {
   toggleMessageDecision,
   updateRoomGovernance,
   uploadRoomExportToStorage,
+  upsertMeetingFile,
   upsertParticipant,
 } from '../repositories/supabase.repository.js';
 import { exportDocxBuffer, exportPptxBuffer } from './office.service.js';
@@ -54,6 +58,7 @@ import type {
   ChatMessage,
   CommitHistoryMeta,
   FileControllerInfo,
+  MeetingFileMeta,
   Participant,
   PendingFileChangeMeta,
   PresenterState,
@@ -270,6 +275,7 @@ export interface RoomRuntime {
   auditLogs: AuditEntry[];
   pendingFileChanges: Map<string, PendingFileChangeRecord>;
   commitHistory: CommitHistoryRecord[];
+  files: Map<string, DbMeetingFileRecord>;
   docYdoc: Y.Doc;
   slidesYdoc: Y.Doc;
   docAwareness: awarenessProtocol.Awareness;
@@ -639,6 +645,33 @@ setRoomEventHandler((roomId, event) => {
     return;
   }
 
+  if (kind === 'SLIDES_YJS_UPDATE') {
+    const updateBase64 = typeof event.updateBase64 === 'string' ? event.updateBase64 : '';
+    if (!updateBase64) return;
+    try {
+      const updateBytes = new Uint8Array(Buffer.from(updateBase64, 'base64'));
+      if (updateBytes.byteLength > 0 && updateBytes.byteLength <= env.MAX_YJS_DOC_BYTES) {
+        Y.applyUpdate(room.slidesYdoc, updateBytes, 'redis-sync');
+      }
+    } catch {
+      // ignore malformed cross-instance Yjs update frame
+    }
+    return;
+  }
+
+  if (kind === 'MEETING_FILES_UPDATED') {
+    const sb = getPersistenceClient(room);
+    if (!sb) return;
+    void loadMeetingFiles(sb, room.id).then((rows) => {
+      if (!room.files) room.files = new Map();
+      for (const r of rows) {
+        room.files.set(r.id, r);
+      }
+      broadcastRoomSnapshot(room);
+    });
+    return;
+  }
+
   if (kind === 'PARTICIPANT_REMOVED') {
     const userId = typeof event.userId === 'string' ? event.userId.trim() : '';
     if (!userId) return;
@@ -1005,6 +1038,237 @@ function scheduleRoomSave(room: RoomRuntime): void {
   }, 1500);
 }
 
+function getActiveFileId(room: RoomRuntime, workspace: WorkspaceTab): string | undefined {
+  return workspace === 'doc' ? room.presenter.activeDocFileId : room.presenter.activeSlidesFileId;
+}
+
+function setActiveFileId(room: RoomRuntime, workspace: WorkspaceTab, fileId: string): void {
+  if (workspace === 'doc') room.presenter.activeDocFileId = fileId;
+  else room.presenter.activeSlidesFileId = fileId;
+}
+
+function stripFileExtension(fileName: string): string {
+  const cleaned = fileName.trim().replace(/\.(docx|pptx)$/i, '').trim();
+  return (cleaned || 'Imported File').slice(0, 100);
+}
+
+function createBlankFileState(workspace: WorkspaceTab, title: string): Uint8Array {
+  const tempDoc = new Y.Doc();
+  const tempOther = new Y.Doc();
+  try {
+    if (workspace === 'doc') {
+      seedBlankWorkspace(tempDoc, tempOther, title);
+      return Y.encodeStateAsUpdate(tempDoc);
+    }
+    seedBlankWorkspace(tempOther, tempDoc, title);
+    return Y.encodeStateAsUpdate(tempDoc);
+  } finally {
+    tempDoc.destroy();
+    tempOther.destroy();
+  }
+}
+
+function toMeetingFileMeta(file: DbMeetingFileRecord): MeetingFileMeta {
+  const { stateBytes: _omit, ...meta } = file;
+  return meta;
+}
+
+function ensureDefaultMeetingFiles(room: RoomRuntime): DbMeetingFileRecord[] {
+  if (!room.files) room.files = new Map();
+  const created: DbMeetingFileRecord[] = [];
+  const host = room.participants.get(room.hostId);
+  const ownerName = host?.name || 'Host';
+  const now = Date.now();
+
+  const ensureOne = (workspace: WorkspaceTab, defaultTitle: string, doc: Y.Doc) => {
+    const existingId = getActiveFileId(room, workspace);
+    if (existingId && room.files.has(existingId)) return;
+    const byWs = Array.from(room.files.values()).find((f) => f.workspace === workspace);
+    if (byWs) {
+      setActiveFileId(room, workspace, byWs.id);
+      return;
+    }
+    const ctrl = getFileController(room.presenter, workspace);
+    const settings = getFileShareSettings(room.presenter, workspace);
+    const rec: DbMeetingFileRecord = {
+      id: `file-${crypto.randomUUID().slice(0, 10)}`,
+      roomId: room.id,
+      workspace,
+      title: defaultTitle,
+      ownerId: room.hostId,
+      ownerAuthUserId: room.hostAuthUserId,
+      ownerName,
+      controllerId: ctrl?.controllerId ?? null,
+      controllerAuthUserId: ctrl?.controllerAuthUserId ?? null,
+      controllerName: ctrl?.controllerName ?? null,
+      shareSettings: { ...settings },
+      stateBytes: Y.encodeStateAsUpdate(doc),
+      createdAt: room.createdAt || now,
+      updatedAt: now,
+    };
+    room.files.set(rec.id, rec);
+    setActiveFileId(room, workspace, rec.id);
+    created.push(rec);
+  };
+
+  ensureOne('doc', `${room.title} (Word)`.slice(0, 100), room.docYdoc);
+  ensureOne('slides', `${room.title} (Slides)`.slice(0, 100), room.slidesYdoc);
+  return created;
+}
+
+async function syncActiveFileState(
+  room: RoomRuntime,
+  workspace: WorkspaceTab,
+  sbOverride?: SbClient,
+  explicitStateBytes?: Uint8Array
+): Promise<void> {
+  if (!room.files) room.files = new Map();
+  const activeId = getActiveFileId(room, workspace);
+  if (!activeId) return;
+  const rec = room.files.get(activeId);
+  if (!rec) return;
+
+  const targetDoc = workspace === 'doc' ? room.docYdoc : room.slidesYdoc;
+  const ctrl = getFileController(room.presenter, workspace);
+  const settings = getFileShareSettings(room.presenter, workspace);
+  rec.stateBytes = explicitStateBytes ?? Y.encodeStateAsUpdate(targetDoc);
+  rec.controllerId = ctrl?.controllerId ?? null;
+  rec.controllerAuthUserId = ctrl?.controllerAuthUserId ?? null;
+  rec.controllerName = ctrl?.controllerName ?? null;
+  rec.shareSettings = { ...settings };
+  rec.updatedAt = Date.now();
+
+  const sb = sbOverride ?? getPersistenceClient(room);
+  if (sb) {
+    await upsertMeetingFile(sb, rec);
+  }
+}
+
+export async function registerImportedMeetingFile(input: {
+  room: RoomRuntime;
+  workspace: WorkspaceTab;
+  actor: Participant;
+  fileName: string;
+  prevStateBytes: Uint8Array;
+  newStateBytes: Uint8Array;
+  sb?: SbClient;
+}): Promise<DbMeetingFileRecord> {
+  const { room, workspace, actor, fileName, prevStateBytes, newStateBytes, sb } = input;
+  const createdDefaults = ensureDefaultMeetingFiles(room);
+  const writerSb = sb ?? getPersistenceClient(room);
+  if (writerSb) {
+    for (const def of createdDefaults) {
+      await upsertMeetingFile(writerSb, def);
+    }
+  }
+
+  // Save the previously active file before switching workspace to the newly imported file
+  await syncActiveFileState(room, workspace, writerSb ?? undefined, prevStateBytes);
+
+  const now = Date.now();
+  const shareSettings: SharedFileEditSettings = {
+    editMode: 'all',
+    allowedEditorIds: [],
+    requireApproval: true,
+    autoApprovedEditorIds: [],
+  };
+  const record: DbMeetingFileRecord = {
+    id: `file-${crypto.randomUUID().slice(0, 10)}`,
+    roomId: room.id,
+    workspace,
+    title: stripFileExtension(fileName),
+    ownerId: actor.id,
+    ownerAuthUserId: actor.authUserId,
+    ownerName: actor.name,
+    controllerId: actor.id,
+    controllerAuthUserId: actor.authUserId,
+    controllerName: actor.name,
+    shareSettings,
+    stateBytes: newStateBytes,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  room.files.set(record.id, record);
+  setActiveFileId(room, workspace, record.id);
+  const nextControllers = { ...(room.presenter.fileControllers ?? {}) };
+  nextControllers[workspace] = {
+    controllerId: actor.id,
+    controllerAuthUserId: actor.authUserId,
+    controllerName: actor.name,
+  };
+  const nextSettingsMap = { ...(room.presenter.fileShareSettings ?? {}) };
+  nextSettingsMap[workspace] = { ...shareSettings };
+  room.presenter.fileControllers = nextControllers;
+  room.presenter.fileShareSettings = nextSettingsMap;
+  if (room.presenter.activeWorkspace === workspace) {
+    room.presenter.controllerId = actor.id;
+    room.presenter.controllerAuthUserId = actor.authUserId;
+    room.presenter.controllerName = actor.name;
+    room.presenter.shareSettings = { ...shareSettings };
+  }
+  room.presenter.syncVersion += 1;
+
+  if (writerSb) {
+    await upsertMeetingFile(writerSb, record);
+    void updateRoomGovernance(writerSb, room.id, { presenter: room.presenter });
+  }
+  void publishRoomEvent(room.id, { eventType: 'MEETING_FILES_UPDATED' });
+  return record;
+}
+
+async function activateMeetingFile(
+  room: RoomRuntime,
+  fileRecord: DbMeetingFileRecord,
+  sbOverride?: SbClient
+): Promise<void> {
+  const workspace = fileRecord.workspace;
+  const currentActiveId = getActiveFileId(room, workspace);
+  if (currentActiveId !== fileRecord.id) {
+    await syncActiveFileState(room, workspace, sbOverride);
+    const targetDoc = workspace === 'doc' ? room.docYdoc : room.slidesYdoc;
+    revertYDocToSnapshot(targetDoc, workspace, fileRecord.stateBytes, 'file-switch');
+    setActiveFileId(room, workspace, fileRecord.id);
+  }
+
+  const nextControllers = { ...(room.presenter.fileControllers ?? {}) };
+  if (fileRecord.controllerId || fileRecord.controllerAuthUserId) {
+    nextControllers[workspace] = {
+      controllerId: fileRecord.controllerId || '',
+      controllerAuthUserId: fileRecord.controllerAuthUserId || '',
+      controllerName: fileRecord.controllerName || fileRecord.ownerName || 'Controller',
+    };
+  } else {
+    delete nextControllers[workspace];
+  }
+  const nextSettingsMap = { ...(room.presenter.fileShareSettings ?? {}) };
+  nextSettingsMap[workspace] = sanitizeShareSettings(fileRecord.shareSettings);
+
+  room.presenter.fileControllers = nextControllers;
+  room.presenter.fileShareSettings = nextSettingsMap;
+  if (room.presenter.activeWorkspace === workspace) {
+    const activeCtrl = nextControllers[workspace];
+    if (activeCtrl) {
+      room.presenter.controllerId = activeCtrl.controllerId;
+      room.presenter.controllerAuthUserId = activeCtrl.controllerAuthUserId;
+      room.presenter.controllerName = activeCtrl.controllerName;
+    } else {
+      room.presenter.isSharing = false;
+      delete room.presenter.controllerId;
+      delete room.presenter.controllerAuthUserId;
+      delete room.presenter.controllerName;
+    }
+    room.presenter.shareSettings = nextSettingsMap[workspace];
+  }
+  room.presenter.syncVersion += 1;
+
+  const sb = sbOverride ?? getPersistenceClient(room);
+  if (sb) {
+    void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+  }
+  await flushRoomYDocs(room, sb ?? undefined);
+}
+
 export async function flushRoomYDocs(room: RoomRuntime, sbOverride?: SbClient): Promise<void> {
   if (room.saveTimer) {
     clearTimeout(room.saveTimer);
@@ -1015,16 +1279,25 @@ export async function flushRoomYDocs(room: RoomRuntime, sbOverride?: SbClient): 
   const docState = Y.encodeStateAsUpdate(room.docYdoc);
   const slidesState = Y.encodeStateAsUpdate(room.slidesYdoc);
   await saveYjsSnapshot(sb, room.id, docState, slidesState);
+  await Promise.all([
+    syncActiveFileState(room, 'doc', sb, docState),
+    syncActiveFileState(room, 'slides', sb, slidesState),
+  ]);
 }
 
 function wireRoomYDocs(room: RoomRuntime): void {
   room.docYdoc.on('update', (update: Uint8Array, origin: unknown) => {
-    if (origin !== 'db-load' && origin !== 'approval' && origin !== 'undo') {
+    if (
+      origin !== 'db-load' &&
+      origin !== 'approval' &&
+      origin !== 'undo' &&
+      origin !== 'file-switch'
+    ) {
       bumpCommitVersion(room, 'doc');
     }
     scheduleRoomSave(room);
     const payloadUpdate =
-      origin === 'docx-import' || origin === 'redis-sync'
+      origin === 'docx-import' || origin === 'file-switch' || origin === 'redis-sync'
         ? Y.encodeStateAsUpdate(room.docYdoc)
         : update;
     const enc = encoding.createEncoder();
@@ -1039,13 +1312,22 @@ function wireRoomYDocs(room: RoomRuntime): void {
   });
 
   room.slidesYdoc.on('update', (update: Uint8Array, origin: unknown) => {
-    if (origin !== 'db-load' && origin !== 'approval' && origin !== 'undo') {
+    if (
+      origin !== 'db-load' &&
+      origin !== 'approval' &&
+      origin !== 'undo' &&
+      origin !== 'file-switch'
+    ) {
       bumpCommitVersion(room, 'slides');
     }
     scheduleRoomSave(room);
+    const payloadUpdate =
+      origin === 'slides-import' || origin === 'file-switch' || origin === 'redis-sync'
+        ? Y.encodeStateAsUpdate(room.slidesYdoc)
+        : update;
     const enc = encoding.createEncoder();
     encoding.writeUint8(enc, CH_SLIDES_SYNC);
-    syncProtocol.writeUpdate(enc, update);
+    syncProtocol.writeUpdate(enc, payloadUpdate);
     const msg = encoding.toUint8Array(enc);
     for (const [uid, conn] of room.connections.entries()) {
       if (origin !== uid && conn.ws.readyState === 1) {
@@ -1140,11 +1422,12 @@ export async function getOrLoadRoomById(
   const row = await getRoomById(client, roomId);
   if (!row) return null;
 
-  const [snapshot, participantList, chat, auditLogs] = await Promise.all([
+  const [snapshot, participantList, chat, auditLogs, dbFiles] = await Promise.all([
     loadYjsSnapshot(client, row.id),
     loadParticipantsForRoom(client, row.id),
     loadChatMessages(client, row.id),
     loadAuditLogs(client, row.id),
+    loadMeetingFiles(client, row.id),
   ]);
 
   const docYdoc = new Y.Doc();
@@ -1220,6 +1503,7 @@ export async function getOrLoadRoomById(
     auditLogs,
     pendingFileChanges: new Map(),
     commitHistory: [],
+    files: new Map(dbFiles.map((f) => [f.id, f])),
     docYdoc,
     slidesYdoc,
     docAwareness: new awarenessProtocol.Awareness(docYdoc),
@@ -1233,6 +1517,12 @@ export async function getOrLoadRoomById(
   };
 
   wireRoomYDocs(runtime);
+  const createdDefaults = ensureDefaultMeetingFiles(runtime);
+  if (createdDefaults.length > 0 && sb) {
+    for (const rec of createdDefaults) {
+      void upsertMeetingFile(sb, rec);
+    }
+  }
   activeRooms.set(runtime.id, runtime);
   scheduleDurationEndTimer(runtime);
   if (runtime.status === 'ACTIVE' && runtime.connections.size === 0) {
@@ -1312,6 +1602,11 @@ export function buildRoomSnapshot(
     auditLogs: isController ? room.auditLogs.slice(0, 60) : [],
     pendingFileChanges: visiblePending,
     commitHistory: visibleHistory,
+    meetingFiles: room.files
+      ? Array.from(room.files.values())
+          .map(toMeetingFileMeta)
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+      : [],
   };
 }
 
@@ -2250,6 +2545,7 @@ async function handleJsonClientMessage(
         }
       }
       if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+      void syncActiveFileState(room, stopWorkspace, sb ?? undefined);
 
       const stopPayload = {
         type: 'FILE_SHARE_STOPPED',
@@ -2340,6 +2636,7 @@ async function handleJsonClientMessage(
     room.presenter.syncVersion += 1;
 
     if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+    void syncActiveFileState(room, workspace, sb ?? undefined);
 
     const payload = {
       type: 'FORCE_FOLLOW_SYNC',
@@ -2390,6 +2687,7 @@ async function handleJsonClientMessage(
     }
     room.presenter.syncVersion += 1;
     if (sb) void updateRoomGovernance(sb, room.id, { presenter: room.presenter });
+    void syncActiveFileState(room, workspace, sb ?? undefined);
     recordAudit(
       room,
       actor.name,
@@ -2398,6 +2696,201 @@ async function handleJsonClientMessage(
       actor.authUserId,
       sb ?? undefined
     );
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
+  if (type === 'CREATE_MEETING_FILE') {
+    if (room.status === 'ENDED') return;
+    if (!effectiveCanUseTools(room, actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Tools access restricted by host.',
+      });
+      return;
+    }
+    const workspace: WorkspaceTab = msg.workspace === 'doc' ? 'doc' : 'slides';
+    if (
+      (workspace === 'doc' && room.policies.docLocked && !isHostOrCoHost(actor.role)) ||
+      (workspace === 'slides' && room.policies.slidesLocked && !isHostOrCoHost(actor.role))
+    ) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: `${workspace === 'doc' ? 'Word documents' : 'Slide decks'} are locked by the host.`,
+      });
+      return;
+    }
+    const rawTitle = typeof msg.title === 'string' ? msg.title.trim() : '';
+    const existingCount = Array.from(room.files.values()).filter(
+      (f) => f.workspace === workspace
+    ).length;
+    const title = (
+      rawTitle ||
+      (workspace === 'doc'
+        ? `Document ${existingCount + 1}`
+        : `Presentation ${existingCount + 1}`)
+    ).slice(0, 100);
+    const createdDefaults = ensureDefaultMeetingFiles(room);
+    if (sb) {
+      for (const def of createdDefaults) {
+        await upsertMeetingFile(sb, def);
+      }
+    }
+    const now = Date.now();
+    const shareSettings: SharedFileEditSettings = {
+      editMode: 'all',
+      allowedEditorIds: [],
+      requireApproval: true,
+      autoApprovedEditorIds: [],
+    };
+    const newRecord: DbMeetingFileRecord = {
+      id: `file-${crypto.randomUUID().slice(0, 10)}`,
+      roomId: room.id,
+      workspace,
+      title,
+      ownerId: actor.id,
+      ownerAuthUserId: actor.authUserId,
+      ownerName: actor.name,
+      controllerId: actor.id,
+      controllerAuthUserId: actor.authUserId,
+      controllerName: actor.name,
+      shareSettings,
+      stateBytes: createBlankFileState(workspace, title),
+      createdAt: now,
+      updatedAt: now,
+    };
+    room.files.set(newRecord.id, newRecord);
+    if (sb) await upsertMeetingFile(sb, newRecord);
+    await activateMeetingFile(room, newRecord, sb ?? undefined);
+    void publishRoomEvent(room.id, { eventType: 'MEETING_FILES_UPDATED' });
+    sendJson(ws, {
+      type: 'ACTIVE_FILE_OPENED',
+      workspace,
+      fileId: newRecord.id,
+      title: newRecord.title,
+    });
+    for (const conn of room.connections.values()) {
+      sendJson(conn.ws, {
+        type: 'HOST_NOTICE',
+        level: 'info',
+        message: `${actor.name} created "${newRecord.title}" in Files.`,
+      });
+    }
+    recordAudit(
+      room,
+      actor.name,
+      'CREATED_MEETING_FILE',
+      `${workspace}: ${newRecord.title}`,
+      actor.authUserId,
+      sb ?? undefined
+    );
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
+  if (type === 'OPEN_MEETING_FILE') {
+    if (room.status === 'ENDED') return;
+    if (!effectiveCanUseTools(room, actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Tools access restricted by host.',
+      });
+      return;
+    }
+    const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
+    if (!fileId) return;
+    let fileRecord = room.files.get(fileId);
+    if (!fileRecord && sb) {
+      const dbFiles = await loadMeetingFiles(sb, room.id);
+      for (const f of dbFiles) room.files.set(f.id, f);
+      fileRecord = room.files.get(fileId);
+    }
+    if (!fileRecord) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'That file could not be found.',
+      });
+      return;
+    }
+    await activateMeetingFile(room, fileRecord, sb ?? undefined);
+    sendJson(ws, {
+      type: 'ACTIVE_FILE_OPENED',
+      workspace: fileRecord.workspace,
+      fileId: fileRecord.id,
+      title: fileRecord.title,
+    });
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
+  if (type === 'RENAME_MEETING_FILE') {
+    if (room.status === 'ENDED') return;
+    const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
+    const nextTitle = typeof msg.title === 'string' ? msg.title.trim().slice(0, 100) : '';
+    if (!fileId || !nextTitle) return;
+    const fileRecord = room.files.get(fileId);
+    if (!fileRecord) return;
+    const canManage =
+      isHostOrCoHost(actor.role) ||
+      fileRecord.ownerId === actor.id ||
+      (Boolean(actor.authUserId) && fileRecord.ownerAuthUserId === actor.authUserId) ||
+      fileRecord.controllerId === actor.id ||
+      (Boolean(actor.authUserId) && fileRecord.controllerAuthUserId === actor.authUserId);
+    if (!canManage) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Only the file creator, Controller, or host can rename this file.',
+      });
+      return;
+    }
+    fileRecord.title = nextTitle;
+    fileRecord.updatedAt = Date.now();
+    if (sb) await upsertMeetingFile(sb, fileRecord);
+    void publishRoomEvent(room.id, { eventType: 'MEETING_FILES_UPDATED' });
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
+  if (type === 'DELETE_MEETING_FILE') {
+    if (room.status === 'ENDED') return;
+    const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
+    if (!fileId) return;
+    const fileRecord = room.files.get(fileId);
+    if (!fileRecord) return;
+    const canDelete =
+      isHostOrCoHost(actor.role) ||
+      fileRecord.ownerId === actor.id ||
+      (Boolean(actor.authUserId) && fileRecord.ownerAuthUserId === actor.authUserId);
+    if (!canDelete) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Only the file creator or host can delete this file.',
+      });
+      return;
+    }
+    const siblings = Array.from(room.files.values()).filter(
+      (f) => f.workspace === fileRecord.workspace && f.id !== fileRecord.id
+    );
+    if (siblings.length === 0) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: `At least one ${fileRecord.workspace === 'doc' ? 'Word' : 'Slides'} file must remain in this meeting.`,
+      });
+      return;
+    }
+    room.files.delete(fileRecord.id);
+    if (getActiveFileId(room, fileRecord.workspace) === fileRecord.id) {
+      await activateMeetingFile(room, siblings[0], sb ?? undefined);
+    }
+    if (sb) await deleteMeetingFileById(sb, room.id, fileRecord.id);
+    void publishRoomEvent(room.id, { eventType: 'MEETING_FILES_UPDATED' });
     broadcastRoomSnapshot(room);
     return;
   }
@@ -2476,6 +2969,7 @@ async function handleJsonClientMessage(
     const hasConflict = baseVersion < currentVersion;
     const record: PendingFileChangeRecord = {
       id: changeId,
+      fileId: getActiveFileId(room, workspace),
       workspace,
       authorId: actor.id,
       authorName: actor.name,
@@ -2559,13 +3053,35 @@ async function handleJsonClientMessage(
     };
 
     if (decision === 'approve') {
+      const targetFileId = record.fileId;
+      const activeId = getActiveFileId(room, record.workspace);
+      const isTargetActive = !targetFileId || targetFileId === activeId;
       const targetDoc = record.workspace === 'doc' ? room.docYdoc : room.slidesYdoc;
-      const prevStateBytes = Y.encodeStateAsUpdate(targetDoc);
+      const storedFile = targetFileId ? room.files.get(targetFileId) : undefined;
+      const prevStateBytes = isTargetActive
+        ? Y.encodeStateAsUpdate(targetDoc)
+        : (storedFile?.stateBytes ?? new Uint8Array());
       try {
-        Y.applyUpdate(targetDoc, record.updateBytes, 'approval');
+        if (isTargetActive) {
+          Y.applyUpdate(targetDoc, record.updateBytes, 'approval');
+        } else if (storedFile) {
+          const offDoc = new Y.Doc();
+          try {
+            if (storedFile.stateBytes.byteLength > 0) {
+              Y.applyUpdate(offDoc, storedFile.stateBytes);
+            }
+            Y.applyUpdate(offDoc, record.updateBytes);
+            storedFile.stateBytes = Y.encodeStateAsUpdate(offDoc);
+            storedFile.updatedAt = Date.now();
+            if (sb) void upsertMeetingFile(sb, storedFile);
+          } finally {
+            offDoc.destroy();
+          }
+        }
         bumpCommitVersion(room, record.workspace);
         room.commitHistory.push({
           id: `cmt-${crypto.randomUUID().slice(0, 8)}`,
+          fileId: targetFileId,
           workspace: record.workspace,
           authorName: record.authorName,
           summary: record.summary,

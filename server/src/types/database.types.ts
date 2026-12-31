@@ -126,6 +126,66 @@ export type Database = {
         }
         Relationships: []
       }
+      meeting_files: {
+        Row: {
+          controller_name: string | null
+          controller_participant_id: string | null
+          controller_user_id: string | null
+          created_at: string
+          id: string
+          owner_name: string
+          owner_participant_id: string
+          owner_user_id: string
+          room_id: string
+          share_settings_json: NonNullable<Json>
+          state_b64: string
+          title: string
+          updated_at: string
+          workspace: string
+        }
+        ComputedFields: never
+        Insert: {
+          controller_name?: string | null
+          controller_participant_id?: string | null
+          controller_user_id?: string | null
+          created_at?: string
+          id: string
+          owner_name: string
+          owner_participant_id: string
+          owner_user_id: string
+          room_id: string
+          share_settings_json?: NonNullable<Json>
+          state_b64?: string
+          title: string
+          updated_at?: string
+          workspace: string
+        }
+        Update: {
+          controller_name?: string | null
+          controller_participant_id?: string | null
+          controller_user_id?: string | null
+          created_at?: string
+          id?: string
+          owner_name?: string
+          owner_participant_id?: string
+          owner_user_id?: string
+          room_id?: string
+          share_settings_json?: NonNullable<Json>
+          state_b64?: string
+          title?: string
+          updated_at?: string
+          workspace?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "meeting_files_room_id_fkey"
+            columns: ["room_id"]
+            isOneToOne: false
+            referencedRelation: "rooms"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       participants: {
         Row: {
           can_edit_doc: boolean

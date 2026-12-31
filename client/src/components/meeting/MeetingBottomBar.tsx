@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Captions,
   FileText,
+  FolderOpen,
   Hand,
   HelpCircle,
   Languages,
@@ -81,10 +82,11 @@ interface MeetingBottomBarProps {
   speechSupported: boolean;
   isFullscreen: boolean;
   isPipOpen: boolean;
-  rightTab: 'host' | 'participants' | 'chat';
+  rightTab: 'host' | 'participants' | 'chat' | 'files';
   drawerOpen: boolean;
   participantCount: number;
   chatCount: number;
+  filesCount: number;
   pendingCount: number;
   isController: boolean;
   onToggleMic: () => void;
@@ -99,7 +101,7 @@ interface MeetingBottomBarProps {
   onChangeTargetLang: (lang: string) => void;
   onSubmitManualCaption: (text: string) => void;
   onMoreAction: (action: MoreMenuAction) => void;
-  onToggleDrawerTab: (tab: 'host' | 'participants' | 'chat') => void;
+  onToggleDrawerTab: (tab: 'host' | 'participants' | 'chat' | 'files') => void;
   onLeaveRoom: () => void;
 }
 
@@ -124,6 +126,7 @@ export function MeetingBottomBar({
   drawerOpen,
   participantCount,
   chatCount,
+  filesCount,
   pendingCount,
   isController,
   onToggleMic,
@@ -379,6 +382,33 @@ export function MeetingBottomBar({
               <span>{canUseTools ? 'Tools' : 'Tools locked'}</span>
             </button>
           </div>
+
+          {/* Meeting Files Button */}
+          <button
+            type="button"
+            onClick={() => onToggleDrawerTab('files')}
+            title="View, create, and import meeting files"
+            aria-label="Files"
+            className={`h-10 px-3 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 transition ${
+              drawerOpen && rightTab === 'files'
+                ? 'glass-btn-primary text-white'
+                : 'glass-btn-secondary text-slate-900'
+            }`}
+          >
+            <FolderOpen className="h-4 w-4" />
+            <span className="hidden sm:inline">Files</span>
+            {filesCount > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${
+                  drawerOpen && rightTab === 'files'
+                    ? 'bg-white/25 text-white'
+                    : 'bg-[#7c5dfa]/15 text-violet-900'
+                }`}
+              >
+                {filesCount}
+              </span>
+            )}
+          </button>
 
           {/* Share Screen */}
           <button

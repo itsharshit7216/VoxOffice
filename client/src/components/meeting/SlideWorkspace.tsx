@@ -1,38 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
-  Bold,
-  Circle,
-  Copy,
-  Crown,
-  Eye,
-  FileUp,
-  Heading,
-  ImagePlus,
-  Layers,
-  Minus,
+  ChevronLeft,
+  ChevronRight,
   Plus,
   Presentation,
-  Printer,
-  Radio,
-  Sparkles,
-  Square,
-  Table as TableIcon,
   Trash2,
-  Type,
-  Undo2,
+  X,
 } from 'lucide-react';
 import * as Y from 'yjs';
-import { EmptyState, LoadingSpinner } from '@/components/ui/empty-state';
+import { EmptyState } from '@/components/ui/empty-state';
 import { importPptxFile } from '@/services/api';
 import {
   addSlideElementInYDoc,
+  base64ToBytes,
   createSlideInYDoc,
+  createSlideWithLayoutInYDoc,
   deleteSlideElementInYDoc,
   deleteSlideInYDoc,
+  duplicateSlideInYDoc,
   readSlidesFromYDoc,
+  reorderSlideInYDoc,
   updateSlideElementInYDoc,
   updateSlideMetaInYDoc,
   type RoomRealtimeClient,
@@ -47,7 +34,7 @@ import type {
   SlideElement,
 } from '@/types';
 import { PendingChangesBanner } from './PendingChangesBanner';
-import { ShareFileButton } from './ShareFileButton';
+import { SlideRibbon } from './SlideRibbon';
 
 interface SlideWorkspaceProps {
   client: RoomRealtimeClient;
@@ -85,6 +72,9 @@ interface SlideWorkspaceProps {
   onProposeChange: (summary: string, updateBytes: Uint8Array, baseVersion: number) => void;
   onUndoLastCommit: () => void;
   laserCursors: LaserCursor[];
+  activeFileTitle?: string;
+  onOpenFiles?: () => void;
+  canUseTools?: boolean;
   onNotice: (level: 'info' | 'warning' | 'error', message: string) => void;
 }
 
@@ -123,6 +113,9 @@ export function SlideWorkspace({
   onProposeChange,
   onUndoLastCommit,
   laserCursors,
+  activeFileTitle,
+  onOpenFiles,
+  canUseTools = true,
   onNotice,
 }: SlideWorkspaceProps) {
   const [draftState, setDraftState] = useState<{
@@ -137,7 +130,7 @@ export function SlideWorkspace({
   hasLocalChangesRef.current = hasLocalChanges;
   const pendingDestroyTimersRef = useRef<Map<Y.Doc, number>>(new Map());
   const isLocalDraft = Boolean(canPropose && draftState);
-  const activeYdoc = draftState?.ydoc ?? client.slidesYdoc;
+  const activeYdoc = isLocalDraft ? draftState!.ydoc : client.slidesYdoc;
   const effectiveCanEdit = canEdit || isLocalDraft;
 
   const [slides, setSlides] = useState<SlideData[]>(() => readSlidesFromYDoc(client.slidesYdoc));
@@ -146,12 +139,21 @@ export function SlideWorkspace({
   const [editingElId, setEditingElId] = useState<string | null>(null);
   const [laserMode, setLaserMode] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [showGrid, setShowGrid] = useState(false);
+  const [showFilmstrip, setShowFilmstrip] = useState(true);
+  const [showNotes, setShowNotes] = useState(true);
+  const [stageZoomMode, setStageZoomMode] = useState<'fit' | 0.75 | 1 | 1.25>('fit');
+  const [transAnimKey, setTransAnimKey] = useState(0);
+  const [slideShowOpen, setSlideShowOpen] = useState(false);
+  const [slideShowIdx, setSlideShowIdx] = useState(0);
   const [remoteSelections, setRemoteSelections] = useState<
     Record<string, { name: string; color: string; slideId: string; elementId: string }>
   >({});
 
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
+  const filmstripRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(0.72);
+  const [thumbScale, setThumbScale] = useState(0.112);
   const pptxFileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -273,6 +275,20 @@ export function SlideWorkspace({
   }, []);
 
   useEffect(() => {
+    const el = filmstripRef.current;
+    if (!el) return;
+    const computeThumb = () => {
+      // w-44 container minus p-2 (16px) and card p-1.5 (12px) and border (2px)
+      const innerW = Math.max(80, el.getBoundingClientRect().width - 30);
+      setThumbScale(innerW / SLIDE_W);
+    };
+    computeThumb();
+    const ro = new ResizeObserver(computeThumb);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
     client.setSelectedSlideElementAwareness(activeSlide?.id ?? null, selectedElId);
   }, [client, activeSlide?.id, selectedElId]);
 
@@ -339,6 +355,8 @@ export function SlideWorkspace({
     }
   };
 
+  const effectiveScale = stageZoomMode === 'fit' ? scale : stageZoomMode;
+
   const startDragElement = (
     e: React.PointerEvent,
     el: SlideElement,
@@ -356,8 +374,8 @@ export function SlideWorkspace({
     const origH = el.h;
 
     const onMove = (mv: PointerEvent) => {
-      const dx = Math.round((mv.clientX - startX) / scale);
-      const dy = Math.round((mv.clientY - startY) / scale);
+      const dx = Math.round((mv.clientX - startX) / effectiveScale);
+      const dy = Math.round((mv.clientY - startY) / effectiveScale);
       if (mode === 'move') {
         const nx = Math.max(0, Math.min(SLIDE_W - origW, origX + dx));
         const ny = Math.max(0, Math.min(SLIDE_H - origH, origY + dy));
@@ -536,11 +554,17 @@ export function SlideWorkspace({
     setImporting(true);
     try {
       const res = await importPptxFile(roomCode, token, file);
+      if (res.slidesUpdateBase64) {
+        client.applyRemoteSlidesUpdate(base64ToBytes(res.slidesUpdateBase64));
+      }
       setLocalSlideIndex(0);
       if (isPresenterOrHost) {
         client.sendPresenterNav('slides', 0);
       }
-      onNotice('info', `Imported ${file.name} (${res.slidesCount} slides).`);
+      onNotice(
+        'info',
+        `Saved "${res.fileTitle || file.name}" (${res.slidesCount} slides) to Files. You are its Controller.`
+      );
     } catch (err) {
       onNotice('error', err instanceof Error ? err.message : 'Failed to import .pptx');
     } finally {
@@ -551,357 +575,299 @@ export function SlideWorkspace({
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!laserMode || !activeSlide) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.round((e.clientX - rect.left) / scale);
-    const y = Math.round((e.clientY - rect.top) / scale);
+    const x = Math.round((e.clientX - rect.left) / effectiveScale);
+    const y = Math.round((e.clientY - rect.top) / effectiveScale);
     client.sendLaserPointer(effectiveSlideIndex, x, y, true);
+  };
+
+  // Keyboard controls for fullscreen Slide Show overlay
+  useEffect(() => {
+    if (!slideShowOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSlideShowOpen(false);
+      } else if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        setSlideShowIdx((prev) => Math.min(slides.length - 1, prev + 1));
+      } else if (e.key === 'ArrowLeft' || e.key === 'Backspace') {
+        e.preventDefault();
+        setSlideShowIdx((prev) => Math.max(0, prev - 1));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [slideShowOpen, slides.length]);
+
+  const handleAddTableSize = (rows: number, cols: number) => {
+    if (!effectiveCanEdit || !activeSlide) return;
+    const maxZ = activeSlide.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
+    const data = Array.from({ length: rows }, (_, ri) =>
+      Array.from({ length: cols }, (_, ci) => (ri === 0 ? `Header ${ci + 1}` : ''))
+    );
+    const newId = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
+      type: 'table',
+      x: 140,
+      y: 180,
+      w: Math.min(1000, cols * 180),
+      h: Math.min(440, rows * 56),
+      rows: data,
+      zIndex: maxZ + 1,
+    });
+    setSelectedElId(newId);
+  };
+
+  const handleModifyTable = (op: 'addRow' | 'delRow' | 'addCol' | 'delCol') => {
+    if (!effectiveCanEdit || !activeSlide || !selectedElement || selectedElement.type !== 'table' || !selectedElement.rows) {
+      return;
+    }
+    const rows = selectedElement.rows.map((r) => [...r]);
+    if (rows.length === 0) return;
+    const cols = rows[0].length;
+    if (op === 'addRow') rows.push(Array(cols).fill(''));
+    else if (op === 'delRow' && rows.length > 1) rows.pop();
+    else if (op === 'addCol') rows.forEach((r, ri) => r.push(ri === 0 ? `Col ${cols + 1}` : ''));
+    else if (op === 'delCol' && cols > 1) rows.forEach((r) => r.pop());
+    updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
+      rows,
+      tableColWidths: undefined,
+      tableCellStyles: undefined,
+    });
+  };
+
+  const handleInsertSlideNumber = (allSlides: boolean) => {
+    if (!effectiveCanEdit) return;
+    const targets = allSlides ? slides : activeSlide ? [activeSlide] : [];
+    for (const s of targets) {
+      const idx = slides.findIndex((x) => x.id === s.id);
+      const maxZ = s.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
+      addSlideElementInYDoc(activeYdoc, s.id, {
+        type: 'text',
+        x: 1180,
+        y: 668,
+        w: 76,
+        h: 36,
+        text: `${idx + 1}`,
+        fontSize: 16,
+        fontWeight: 'normal',
+        textAlign: 'right',
+        color: '#64748b',
+        zIndex: maxZ + 1,
+      });
+    }
+    onNotice('info', allSlides ? 'Added slide numbers to all slides.' : 'Added slide number.');
+  };
+
+  const handleInsertSymbol = (sym: string) => {
+    if (!effectiveCanEdit || !activeSlide) return;
+    if (
+      selectedElement &&
+      selectedElement.type !== 'image' &&
+      selectedElement.type !== 'line' &&
+      selectedElement.type !== 'table'
+    ) {
+      updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
+        text: `${selectedElement.text ?? ''}${sym}`,
+      });
+      return;
+    }
+    const maxZ = activeSlide.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
+    const id = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
+      type: 'text',
+      x: 580,
+      y: 310,
+      w: 120,
+      h: 90,
+      text: sym,
+      fontSize: 48,
+      fontWeight: 'normal',
+      textAlign: 'center',
+      color: '#09090b',
+      zIndex: maxZ + 1,
+    });
+    setSelectedElId(id);
+  };
+
+  const handleReorderElement = (mode: 'front' | 'back' | 'forward' | 'backward') => {
+    if (!effectiveCanEdit || !activeSlide || !selectedElement) return;
+    const zs = activeSlide.elements.map((e) => e.zIndex);
+    const maxZ = Math.max(...zs, 1);
+    const minZ = Math.min(...zs, 1);
+    const nextZ =
+      mode === 'front'
+        ? maxZ + 1
+        : mode === 'back'
+          ? Math.max(0, minZ - 1)
+          : mode === 'forward'
+            ? selectedElement.zIndex + 1
+            : Math.max(0, selectedElement.zIndex - 1);
+    updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, { zIndex: nextZ });
   };
 
   const visibleLasers = laserCursors.filter(
     (l) => l.active && l.slideIndex === effectiveSlideIndex && Date.now() - l.updatedAt < 4000
   );
 
+  const activeTransitionClass =
+    activeSlide?.transition === 'fade'
+      ? 'vox-slide-trans-fade'
+      : activeSlide?.transition === 'slide'
+        ? 'vox-slide-trans-slide'
+        : activeSlide?.transition === 'zoom'
+          ? 'vox-slide-trans-zoom'
+          : '';
+
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-transparent">
-      {/* Toolbar */}
-      <div className="no-print relative z-30 border-b glass-bar px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md glass-subpanel text-xs text-slate-900">
-            <Radio className="h-3 w-3 text-emerald-600" />
-            <span className="font-medium">{presenterName}</span>
-            <span className="text-slate-600">· Slide {presenter.activeSlideIndex + 1}</span>
-          </div>
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleImageUpload}
+      />
+      <input
+        ref={pptxFileInputRef}
+        type="file"
+        accept=".pptx"
+        className="hidden"
+        onChange={handleImportPptx}
+      />
 
-          {!isPresenterOrHost && (
-            <button
-              type="button"
-              disabled={lockFreeRoam}
-              onClick={() => onToggleFollow(!followPresenter)}
-              className={`px-2.5 py-1 rounded-md text-xs border transition flex items-center gap-1.5 ${
-                followPresenter
-                  ? 'glass-btn-secondary text-slate-900'
-                  : 'border-amber-500/45 bg-amber-500/18 text-amber-900 backdrop-blur-md'
-              } disabled:opacity-50`}
-            >
-              <Eye className="h-3.5 w-3.5" />
-              {followPresenter ? 'Following' : 'Snap to presenter'}
-            </button>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1">
-          {effectiveCanEdit && (
-            <>
-              <button
-                type="button"
-                onClick={() => setLaserMode((v) => !v)}
-                className={`px-2 py-1 rounded-md text-xs flex items-center gap-1 border transition ${
-                  laserMode
-                    ? 'bg-rose-600 border-rose-400 text-white'
-                    : 'glass-btn-secondary text-slate-900'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                Laser
-              </button>
-              <div className="h-4 w-px bg-white/40 mx-1" />
-              <button
-                type="button"
-                onClick={() => addElement('heading')}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Heading"
-              >
-                <Heading className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => addElement('text')}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Text box"
-              >
-                <Type className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => addElement('rect')}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Rectangle"
-              >
-                <Square className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => addElement('circle')}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Circle"
-              >
-                <Circle className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => addElement('line')}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Line"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => addElement('table')}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Table"
-              >
-                <TableIcon className="h-3.5 w-3.5" />
-              </button>
-              <input
-                ref={imageInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={handleImageUpload}
-              />
-              <button
-                type="button"
-                onClick={() => imageInputRef.current?.click()}
-                className="p-1.5 rounded-md text-slate-700 hover:bg-white/30 hover:text-slate-950 transition"
-                title="Image"
-              >
-                <ImagePlus className="h-3.5 w-3.5" />
-              </button>
-              <div className="h-4 w-px bg-white/40 mx-1" />
-            </>
-          )}
-
-          {isController && (
-            <>
-              <span className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[#7c5dfa]/15 border border-violet-400/40 text-[11px] font-semibold text-violet-900">
-                <Crown className="h-3 w-3 text-[#7c5dfa]" />
-                Controller
-              </span>
-              <button
-                type="button"
-                disabled={undoCount === 0}
-                onClick={onUndoLastCommit}
-                title={
-                  undoCount > 0
-                    ? `Undo latest committed change (${undoCount} available)`
-                    : 'No committed changes to undo'
-                }
-                className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-45 text-xs font-medium text-slate-900 flex items-center gap-1 transition"
-              >
-                <Undo2 className="h-3.5 w-3.5 text-slate-700" />
-                <span>Undo{undoCount > 0 ? ` (${undoCount})` : ''}</span>
-              </button>
-            </>
-          )}
-          <input
-            ref={pptxFileInputRef}
-            type="file"
-            accept=".pptx"
-            className="hidden"
-            onChange={handleImportPptx}
-          />
-          {canEdit && !isLocalDraft && (
-            <button
-              type="button"
-              disabled={importing}
-              onClick={() => pptxFileInputRef.current?.click()}
-              className="px-2.5 py-1 rounded-md glass-btn-secondary disabled:opacity-55 text-xs font-medium text-slate-900 flex items-center gap-1.5 transition"
-            >
-              {importing ? (
-                <LoadingSpinner className="h-3.5 w-3.5 text-slate-700" />
-              ) : (
-                <FileUp className="h-3.5 w-3.5 text-slate-600" />
-              )}
-              {importing ? 'Parsing...' : 'Import .pptx'}
-            </button>
-          )}
-          <ShareFileButton
-            isSharing={isSharingFile}
-            shareTitle="Show this slide on every participant's screen"
-            controllerLockedBy={!isController ? controllerName : undefined}
-            shareSettings={shareSettings}
-            participants={participants}
-            selfId={selfId}
-            pendingChanges={pendingChanges}
-            onShare={() => onShareWindow(effectiveSlideIndex)}
-            onStopShare={onStopShareWindow}
-            onUpdateSettings={onUpdateShareSettings}
-            onReviewChange={onReviewChange}
-          />
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="px-2 py-1 rounded-md glass-btn-secondary text-xs text-slate-900 transition"
-            title="Print / Save PDF"
-          >
-            <Printer className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      </div>
-
-      {/* Selected Element Properties Bar */}
-      {effectiveCanEdit && selectedElement && activeSlide && (
-        <div className="no-print border-b glass-bar px-3 py-1 flex flex-wrap items-center gap-2.5 text-xs">
-          {selectedElement.type !== 'image' &&
-            selectedElement.type !== 'line' &&
-            selectedElement.type !== 'table' && (
-              <>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
-                        fontSize: Math.max(12, (selectedElement.fontSize ?? 18) - 2),
-                      })
-                    }
-                    className="px-1.5 py-0.5 rounded glass-btn-secondary text-slate-900 transition"
-                  >
-                    A-
-                  </button>
-                  <span className="w-6 text-center font-mono text-slate-900 font-medium">
-                    {selectedElement.fontSize ?? 18}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
-                        fontSize: Math.min(72, (selectedElement.fontSize ?? 18) + 2),
-                      })
-                    }
-                    className="px-1.5 py-0.5 rounded glass-btn-secondary text-slate-900 transition"
-                  >
-                    A+
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
-                      fontWeight: selectedElement.fontWeight === 'bold' ? 'normal' : 'bold',
-                    })
-                  }
-                  className={`p-1 rounded transition ${
-                    selectedElement.fontWeight === 'bold'
-                      ? 'glass-btn-primary text-white'
-                      : 'glass-btn-secondary text-slate-900'
-                  }`}
-                >
-                  <Bold className="h-3 w-3" />
-                </button>
-
-                <div className="flex items-center gap-0.5 glass-subpanel rounded p-0.5">
-                  {(['left', 'center', 'right'] as const).map((al) => (
-                    <button
-                      key={al}
-                      type="button"
-                      onClick={() =>
-                        updateSlideElementInYDoc(
-                          activeYdoc,
-                          activeSlide.id,
-                          selectedElement.id,
-                          { textAlign: al }
-                        )
-                      }
-                      className={`p-1 rounded transition ${
-                        (selectedElement.textAlign ?? 'left') === al
-                          ? 'glass-btn-primary text-white'
-                          : 'text-slate-600 hover:text-slate-950'
-                      }`}
-                    >
-                      {al === 'left' ? (
-                        <AlignLeft className="h-3 w-3" />
-                      ) : al === 'center' ? (
-                        <AlignCenter className="h-3 w-3" />
-                      ) : (
-                        <AlignRight className="h-3 w-3" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-1">
-                  {['#09090b', '#fafafa', '#2563eb', '#059669', '#dc2626'].map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() =>
-                        updateSlideElementInYDoc(
-                          activeYdoc,
-                          activeSlide.id,
-                          selectedElement.id,
-                          { color: c }
-                        )
-                      }
-                      className="h-3.5 w-3.5 rounded-full border border-white/60 shadow-sm"
-                      style={{ backgroundColor: c }}
-                    />
-                  ))}
-                </div>
-              </>
-            )}
-
-          {selectedElement.bgColor !== undefined && (
-            <div className="flex items-center gap-1">
-              <span className="text-slate-700 font-medium">Fill:</span>
-              {['#ffffff', '#f4f4f5', '#18181b', '#eff6ff', '#ecfdf5'].map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  onClick={() =>
-                    updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
-                      bgColor: c,
-                    })
-                  }
-                  className="h-3.5 w-3.5 rounded border border-white/60 shadow-sm"
-                  style={{ backgroundColor: c }}
-                />
-              ))}
-            </div>
-          )}
-
-          <div className="ml-auto flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                const maxZ = activeSlide.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
-                updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, {
-                  zIndex: maxZ + 1,
-                });
-              }}
-              className="px-2 py-0.5 rounded glass-btn-secondary text-slate-900 flex items-center gap-1 transition"
-            >
-              <Layers className="h-3 w-3" /> Front
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const { id: _ignore, ...rest } = selectedElement;
-                const copyId = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
-                  ...rest,
-                  x: Math.min(SLIDE_W - rest.w, rest.x + 24),
-                  y: Math.min(SLIDE_H - rest.h, rest.y + 24),
-                  zIndex: rest.zIndex + 1,
-                });
-                setSelectedElId(copyId);
-              }}
-              className="px-2 py-0.5 rounded glass-btn-secondary text-slate-900 flex items-center gap-1 transition"
-            >
-              <Copy className="h-3 w-3" /> Duplicate
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                deleteSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id);
-                setSelectedElId(null);
-              }}
-              className="px-2 py-0.5 rounded border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 flex items-center gap-1 transition"
-            >
-              <Trash2 className="h-3 w-3" /> Delete
-            </button>
-          </div>
-        </div>
-      )}
+      <SlideRibbon
+        effectiveCanEdit={effectiveCanEdit}
+        canUseTools={canUseTools}
+        isSlidesLocked={isSlidesLocked}
+        isController={isController}
+        controllerName={controllerName}
+        isSharingFile={isSharingFile}
+        isPresenterOrHost={isPresenterOrHost}
+        presenter={presenter}
+        presenterName={presenterName}
+        followPresenter={followPresenter}
+        lockFreeRoam={lockFreeRoam}
+        undoCount={undoCount}
+        importing={importing}
+        activeFileTitle={activeFileTitle}
+        slidesCount={slides.length}
+        activeSlideIndex={effectiveSlideIndex}
+        activeSlide={activeSlide}
+        selectedElement={selectedElement}
+        laserMode={laserMode}
+        showGrid={showGrid}
+        showFilmstrip={showFilmstrip}
+        showNotes={showNotes}
+        stageZoomMode={stageZoomMode}
+        shareSettings={shareSettings}
+        participants={participants}
+        selfId={selfId}
+        pendingChanges={pendingChanges}
+        onToggleFollow={onToggleFollow}
+        onToggleLaser={() => setLaserMode((v) => !v)}
+        onToggleGrid={() => setShowGrid((v) => !v)}
+        onToggleFilmstrip={() => setShowFilmstrip((v) => !v)}
+        onToggleNotes={() => setShowNotes((v) => !v)}
+        onChangeStageZoom={setStageZoomMode}
+        onAddSlideLayout={(layout) => {
+          createSlideWithLayoutInYDoc(activeYdoc, layout);
+          selectSlide(slides.length);
+        }}
+        onDuplicateSlide={() => {
+          if (!activeSlide) return;
+          const dupId = duplicateSlideInYDoc(activeYdoc, activeSlide.id);
+          if (dupId) selectSlide(effectiveSlideIndex + 1);
+        }}
+        onDeleteSlide={() => {
+          if (!activeSlide || slides.length <= 1) return;
+          deleteSlideInYDoc(activeYdoc, activeSlide.id);
+          selectSlide(Math.max(0, effectiveSlideIndex - 1));
+        }}
+        onMoveSlide={(dir) => {
+          const target = effectiveSlideIndex + dir;
+          if (target < 0 || target >= slides.length) return;
+          reorderSlideInYDoc(activeYdoc, effectiveSlideIndex, target);
+          selectSlide(target);
+        }}
+        onAddElement={addElement}
+        onAddTableSize={handleAddTableSize}
+        onModifyTable={handleModifyTable}
+        onUpdateElement={(patch) => {
+          if (!activeSlide || !selectedElement) return;
+          updateSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id, patch);
+        }}
+        onDuplicateElement={() => {
+          if (!activeSlide || !selectedElement) return;
+          const { id: _ignore, ...rest } = selectedElement;
+          const copyId = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
+            ...rest,
+            x: Math.min(SLIDE_W - rest.w, rest.x + 24),
+            y: Math.min(SLIDE_H - rest.h, rest.y + 24),
+            zIndex: rest.zIndex + 1,
+          });
+          setSelectedElId(copyId);
+        }}
+        onDeleteElement={() => {
+          if (!activeSlide || !selectedElement) return;
+          deleteSlideElementInYDoc(activeYdoc, activeSlide.id, selectedElement.id);
+          setSelectedElId(null);
+        }}
+        onReorderElement={handleReorderElement}
+        onUpdateSlideMeta={(patch) => {
+          if (!activeSlide) return;
+          updateSlideMetaInYDoc(activeYdoc, activeSlide.id, patch);
+          if (patch.transition) setTransAnimKey((k) => k + 1);
+        }}
+        onApplyThemeAll={(bg, textColor) => {
+          for (const s of slides) {
+            updateSlideMetaInYDoc(activeYdoc, s.id, { background: bg });
+            for (const el of s.elements) {
+              if (!el.bgColor && el.type !== 'image' && el.type !== 'table' && el.type !== 'line') {
+                updateSlideElementInYDoc(activeYdoc, s.id, el.id, { color: textColor });
+              }
+            }
+          }
+          onNotice('info', 'Applied theme to all slides.');
+        }}
+        onApplyTransitionAll={(transition) => {
+          for (const s of slides) {
+            updateSlideMetaInYDoc(activeYdoc, s.id, { transition });
+          }
+          onNotice('info', `Applied "${transition}" transition to all slides.`);
+        }}
+        onPreviewTransition={() => setTransAnimKey((k) => k + 1)}
+        onStartSlideShow={(fromBeginning) => {
+          if (slides.length === 0) return;
+          setSlideShowIdx(fromBeginning ? 0 : effectiveSlideIndex);
+          setSlideShowOpen(true);
+        }}
+        onInsertDate={() => {
+          if (!activeSlide) return;
+          const maxZ = activeSlide.elements.reduce((m, e) => Math.max(m, e.zIndex), 0);
+          const id = addSlideElementInYDoc(activeYdoc, activeSlide.id, {
+            type: 'text',
+            x: 960,
+            y: 668,
+            w: 220,
+            h: 36,
+            text: new Date().toLocaleDateString(),
+            fontSize: 16,
+            fontWeight: 'normal',
+            textAlign: 'right',
+            color: '#64748b',
+            zIndex: maxZ + 1,
+          });
+          setSelectedElId(id);
+        }}
+        onInsertSlideNumber={handleInsertSlideNumber}
+        onInsertSymbol={handleInsertSymbol}
+        onTriggerImportPptx={() => pptxFileInputRef.current?.click()}
+        onTriggerInsertImage={() => imageInputRef.current?.click()}
+        onOpenFiles={onOpenFiles}
+        onUndoLastCommit={onUndoLastCommit}
+        onShareWindow={() => onShareWindow(effectiveSlideIndex)}
+        onStopShareWindow={onStopShareWindow}
+        onUpdateShareSettings={onUpdateShareSettings}
+        onReviewChange={onReviewChange}
+      />
 
       <PendingChangesBanner
         isController={isController}
@@ -926,7 +892,8 @@ export function SlideWorkspace({
 
       {/* Filmstrip + Canvas */}
       <div className="flex-1 flex min-h-0">
-        <div className="no-print w-44 border-r glass-bar flex flex-col min-h-0">
+        {showFilmstrip && (
+          <div className="no-print w-44 border-r glass-bar flex flex-col min-h-0">
           <div className="p-2.5 border-b border-white/30 flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-700">Slides ({slides.length})</span>
             {effectiveCanEdit && (
@@ -943,7 +910,7 @@ export function SlideWorkspace({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-2">
+          <div ref={filmstripRef} className="flex-1 overflow-y-auto p-2 space-y-2">
             {slides.map((s, idx) => {
               const isSelected = idx === effectiveSlideIndex;
               const isPresenterHere = idx === presenter.activeSlideIndex;
@@ -988,32 +955,117 @@ export function SlideWorkspace({
                   >
                     <div
                       className="origin-top-left pointer-events-none"
-                      style={{ width: SLIDE_W, height: SLIDE_H, transform: 'scale(0.115)' }}
+                      style={{
+                        width: SLIDE_W,
+                        height: SLIDE_H,
+                        transform: `scale(${thumbScale})`,
+                      }}
                     >
-                      {s.elements.map((el) => (
-                        <div
-                          key={el.id}
-                          style={{
-                            position: 'absolute',
-                            left: el.x,
-                            top: el.y,
-                            width: el.w,
-                            height: el.h,
-                            backgroundColor: el.bgColor,
-                            color: el.color,
-                            fontSize: el.fontSize,
-                            fontWeight: el.fontWeight,
-                            overflow: 'hidden',
-                            whiteSpace: 'pre-wrap',
-                          }}
-                        >
-                          {el.type === 'image' && el.src ? (
-                            <img src={el.src} alt="" className="w-full h-full object-contain" />
-                          ) : (
-                            el.text
-                          )}
-                        </div>
-                      ))}
+                      {s.elements.map((el) => {
+                        const pad = el.padding
+                          ? `${el.padding[0]}px ${el.padding[1]}px ${el.padding[2]}px ${el.padding[3]}px`
+                          : el.type === 'rect' || el.type === 'callout' || el.type === 'circle'
+                            ? '6px 8px'
+                            : '4px 6px';
+                        return (
+                          <div
+                            key={el.id}
+                            style={{
+                              position: 'absolute',
+                              left: el.x,
+                              top: el.y,
+                              width: el.w,
+                              height: el.h,
+                              zIndex: el.zIndex,
+                              backgroundColor: el.type === 'line' ? undefined : el.bgColor,
+                              border:
+                                el.type === 'line'
+                                  ? 'none'
+                                  : el.borderColor
+                                    ? `${el.borderWidth ?? 1.5}px solid ${el.borderColor}`
+                                    : undefined,
+                              borderRadius:
+                                el.type === 'circle'
+                                  ? '9999px'
+                                  : el.borderRadius !== undefined
+                                    ? `${el.borderRadius}px`
+                                    : el.type === 'callout'
+                                      ? '10px'
+                                      : '0px',
+                              transform: el.rotation ? `rotate(${el.rotation}deg)` : undefined,
+                              color: el.color,
+                              fontSize: el.fontSize,
+                              fontWeight: el.fontWeight,
+                              fontStyle: el.fontStyle,
+                              fontFamily: el.fontFamily,
+                              textAlign: el.textAlign,
+                              lineHeight: el.lineHeight ?? 1.2,
+                              overflow: 'hidden',
+                              whiteSpace: 'pre-wrap',
+                              overflowWrap: 'break-word',
+                              boxSizing: 'border-box',
+                            }}
+                          >
+                            {el.type === 'line' ? (
+                              <div
+                                style={{
+                                  width: '100%',
+                                  height: `${Math.max(2, el.borderWidth ?? 2)}px`,
+                                  backgroundColor: el.borderColor || el.color || '#27272a',
+                                }}
+                              />
+                            ) : el.type === 'image' && el.src ? (
+                              <img src={el.src} alt="" className="w-full h-full object-contain" />
+                            ) : el.type === 'table' && el.rows ? (
+                              <table
+                                style={{
+                                  width: '100%',
+                                  height: '100%',
+                                  tableLayout: 'fixed',
+                                  borderCollapse: 'collapse',
+                                }}
+                              >
+                                {el.tableColWidths && (
+                                  <colgroup>
+                                    {el.tableColWidths.map((pct, ci) => (
+                                      <col key={ci} style={{ width: `${pct}%` }} />
+                                    ))}
+                                  </colgroup>
+                                )}
+                                <tbody>
+                                  {el.rows.map((row, ri) => (
+                                    <tr key={ri}>
+                                      {row.map((cell, ci) => {
+                                        const st = el.tableCellStyles?.[ri]?.[ci];
+                                        return (
+                                          <td
+                                            key={ci}
+                                            style={{
+                                              border: '1px solid #d4d4d8',
+                                              backgroundColor: st?.bgColor,
+                                              color: st?.color || '#09090b',
+                                              fontSize: st?.fontSize ?? 12,
+                                              fontWeight: st?.bold ? 'bold' : 'normal',
+                                              overflow: 'hidden',
+                                              padding: '2px 4px',
+                                            }}
+                                          >
+                                            {cell}
+                                          </td>
+                                        );
+                                      })}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            ) : (
+                              <div style={{ padding: pad, width: '100%', height: '100%' }}>
+                                {el.text}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -1021,6 +1073,7 @@ export function SlideWorkspace({
             })}
           </div>
         </div>
+        )}
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           <div
@@ -1029,7 +1082,7 @@ export function SlideWorkspace({
               setSelectedElId(null);
               setEditingElId(null);
             }}
-            className="flex-1 flex items-center justify-center p-5 overflow-hidden bg-transparent"
+            className="flex-1 flex items-center justify-center p-5 overflow-auto bg-transparent"
           >
             {!activeSlide ? (
               <EmptyState
@@ -1058,8 +1111,9 @@ export function SlideWorkspace({
               />
             ) : (
               <div
-                style={{ width: SLIDE_W * scale, height: SLIDE_H * scale }}
-                className="print-area relative rounded-xl overflow-hidden glass-panel shrink-0"
+                key={`${activeSlide.id}-${transAnimKey}`}
+                style={{ width: SLIDE_W * effectiveScale, height: SLIDE_H * effectiveScale }}
+                className={`print-area relative rounded-xl overflow-hidden glass-panel shrink-0 ${activeTransitionClass}`}
               >
                 <div
                   onPointerMove={handleStagePointerMove}
@@ -1069,9 +1123,13 @@ export function SlideWorkspace({
                   style={{
                     width: SLIDE_W,
                     height: SLIDE_H,
-                    transform: `scale(${scale})`,
+                    transform: `scale(${effectiveScale})`,
                     transformOrigin: 'top left',
                     backgroundColor: activeSlide.background,
+                    backgroundImage: showGrid
+                      ? 'linear-gradient(to right, rgba(124,93,250,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(124,93,250,0.12) 1px, transparent 1px)'
+                      : undefined,
+                    backgroundSize: showGrid ? '40px 40px' : undefined,
                     cursor: laserMode ? 'crosshair' : 'default',
                   }}
                   className="relative select-none"
@@ -1106,19 +1164,25 @@ export function SlideWorkspace({
                           width: el.w,
                           height: el.h,
                           zIndex: el.zIndex,
-                          backgroundColor: el.bgColor,
+                          boxSizing: 'border-box',
+                          backgroundColor: el.type === 'line' ? undefined : el.bgColor,
                           border:
                             el.type === 'line'
                               ? 'none'
                               : el.borderColor
-                                ? `1.5px solid ${el.borderColor}`
+                                ? `${el.borderWidth ?? 1.5}px solid ${el.borderColor}`
                                 : '1px solid transparent',
                           borderRadius:
                             el.type === 'circle'
                               ? '9999px'
-                              : el.type === 'rect' || el.type === 'callout'
-                                ? '8px'
-                                : '4px',
+                              : el.borderRadius !== undefined
+                                ? `${el.borderRadius}px`
+                                : el.type === 'callout'
+                                  ? '10px'
+                                  : el.type === 'rect'
+                                    ? '6px'
+                                    : '2px',
+                          transform: el.rotation ? `rotate(${el.rotation}deg)` : undefined,
                           outline: isSelected
                             ? '2.5px solid #2563eb'
                             : remoteSel
@@ -1138,13 +1202,16 @@ export function SlideWorkspace({
 
                         {el.type === 'line' ? (
                           <div
-                            style={{
-                              width: '100%',
-                              height: '3px',
-                              marginTop: '6px',
-                              backgroundColor: el.borderColor || el.color || '#27272a',
-                            }}
-                          />
+                            className="w-full h-full flex items-center"
+                          >
+                            <div
+                              style={{
+                                width: '100%',
+                                height: `${Math.max(2, el.borderWidth ?? 2)}px`,
+                                backgroundColor: el.borderColor || el.color || '#27272a',
+                              }}
+                            />
+                          </div>
                         ) : el.type === 'image' && el.src ? (
                           <img
                             src={el.src}
@@ -1153,45 +1220,84 @@ export function SlideWorkspace({
                             className="w-full h-full object-contain"
                           />
                         ) : el.type === 'table' && el.rows ? (
-                          <div className="w-full h-full overflow-auto bg-white text-zinc-900 border border-zinc-300">
-                            <table className="w-full h-full border-collapse text-sm">
+                          <div className="w-full h-full overflow-hidden bg-white text-zinc-900 border border-zinc-300">
+                            <table
+                              className="w-full h-full border-collapse"
+                              style={{ tableLayout: 'fixed' }}
+                            >
+                              {el.tableColWidths && el.tableColWidths.length > 0 && (
+                                <colgroup>
+                                  {el.tableColWidths.map((pct, ci) => (
+                                    <col key={ci} style={{ width: `${pct}%` }} />
+                                  ))}
+                                </colgroup>
+                              )}
                               <tbody>
                                 {el.rows.map((row, rIdx) => (
                                   <tr key={rIdx}>
-                                    {row.map((cell, cIdx) => (
-                                      <td
-                                        key={cIdx}
-                                        className={`border border-zinc-300 p-2 ${
-                                          rIdx === 0 ? 'bg-zinc-100 font-semibold' : ''
-                                        }`}
-                                      >
-                                        {effectiveCanEdit && isEditing ? (
-                                          <input
-                                            value={cell}
-                                            onClick={(e) => e.stopPropagation()}
-                                            onPointerDown={(e) => e.stopPropagation()}
-                                            onChange={(ev) => {
-                                              const nextRows = el.rows!.map((r, ri) =>
-                                                ri === rIdx
-                                                  ? r.map((v, ci) =>
-                                                      ci === cIdx ? ev.target.value : v
-                                                    )
-                                                  : r
-                                              );
-                                              updateSlideElementInYDoc(
-                                                activeYdoc,
-                                                activeSlide.id,
-                                                el.id,
-                                                { rows: nextRows }
-                                              );
-                                            }}
-                                            className="w-full bg-transparent outline-none text-zinc-900"
-                                          />
-                                        ) : (
-                                          <span>{cell || '\u00a0'}</span>
-                                        )}
-                                      </td>
-                                    ))}
+                                    {row.map((cell, cIdx) => {
+                                      const hasStyles = Array.isArray(el.tableCellStyles);
+                                      const st = el.tableCellStyles?.[rIdx]?.[cIdx];
+                                      return (
+                                        <td
+                                          key={cIdx}
+                                          style={{
+                                            backgroundColor:
+                                              st?.bgColor ??
+                                              (!hasStyles && rIdx === 0 ? '#f4f4f5' : undefined),
+                                            color: st?.color ?? '#09090b',
+                                            fontWeight:
+                                              st?.bold !== undefined
+                                                ? st.bold
+                                                  ? 'bold'
+                                                  : 'normal'
+                                                : !hasStyles && rIdx === 0
+                                                  ? '600'
+                                                  : 'normal',
+                                            fontStyle: st?.italic ? 'italic' : 'normal',
+                                            textAlign: st?.align ?? 'left',
+                                            verticalAlign: st?.vAlign ?? 'middle',
+                                            fontSize: st?.fontSize
+                                              ? `${st.fontSize}px`
+                                              : el.rows![0].length >= 6
+                                                ? '11px'
+                                                : '13px',
+                                            overflowWrap: 'break-word',
+                                            lineHeight: 1.3,
+                                          }}
+                                          className="border border-zinc-300 px-1.5 py-1 overflow-hidden"
+                                        >
+                                          {effectiveCanEdit && isEditing ? (
+                                            <input
+                                              value={cell}
+                                              onClick={(e) => e.stopPropagation()}
+                                              onPointerDown={(e) => e.stopPropagation()}
+                                              onChange={(ev) => {
+                                                const nextRows = el.rows!.map((r, ri) =>
+                                                  ri === rIdx
+                                                    ? r.map((v, ci) =>
+                                                        ci === cIdx ? ev.target.value : v
+                                                      )
+                                                    : r
+                                                );
+                                                updateSlideElementInYDoc(
+                                                  activeYdoc,
+                                                  activeSlide.id,
+                                                  el.id,
+                                                  { rows: nextRows }
+                                                );
+                                              }}
+                                              className="w-full bg-transparent outline-none"
+                                              style={{ color: 'inherit', textAlign: 'inherit' }}
+                                            />
+                                          ) : (
+                                            <span className="whitespace-pre-wrap">
+                                              {cell || '\u00a0'}
+                                            </span>
+                                          )}
+                                        </td>
+                                      );
+                                    })}
                                   </tr>
                                 ))}
                               </tbody>
@@ -1212,9 +1318,16 @@ export function SlideWorkspace({
                               color: el.color || '#09090b',
                               fontSize: el.fontSize || 20,
                               fontWeight: el.fontWeight || 'normal',
+                              fontStyle: el.fontStyle || 'normal',
+                              textDecoration: el.textDecoration || 'none',
+                              fontFamily: el.fontFamily,
                               textAlign: el.textAlign || 'left',
+                              lineHeight: el.lineHeight ?? 1.25,
+                              padding: el.padding
+                                ? `${el.padding[0]}px ${el.padding[1]}px ${el.padding[2]}px ${el.padding[3]}px`
+                                : '8px 10px',
                             }}
-                            className="w-full h-full bg-black/5 p-3 outline-none resize-none leading-snug"
+                            className="w-full h-full bg-black/5 outline-none resize-none box-border"
                           />
                         ) : (
                           <div
@@ -1222,21 +1335,29 @@ export function SlideWorkspace({
                               color: el.color || '#09090b',
                               fontSize: el.fontSize || 20,
                               fontWeight: el.fontWeight || 'normal',
+                              fontStyle: el.fontStyle || 'normal',
+                              textDecoration: el.textDecoration || 'none',
+                              fontFamily: el.fontFamily,
                               textAlign: el.textAlign || 'left',
+                              lineHeight: el.lineHeight ?? 1.25,
+                              padding: el.padding
+                                ? `${el.padding[0]}px ${el.padding[1]}px ${el.padding[2]}px ${el.padding[3]}px`
+                                : '8px 10px',
                             }}
-                            className={`w-full h-full p-3 whitespace-pre-wrap leading-snug overflow-hidden ${
-                              el.type === 'circle' || el.type === 'callout' || el.type === 'rect'
-                                ? 'flex items-center'
-                                : ''
-                            } ${
-                              el.textAlign === 'center'
+                            className={`w-full h-full whitespace-pre-wrap overflow-hidden box-border flex flex-col ${
+                              (el.verticalAlign ??
+                                (el.type === 'circle' || el.type === 'callout' || el.type === 'rect'
+                                  ? 'middle'
+                                  : 'top')) === 'middle'
                                 ? 'justify-center'
-                                : el.textAlign === 'right'
+                                : el.verticalAlign === 'bottom'
                                   ? 'justify-end'
                                   : 'justify-start'
                             }`}
-                          >
-                            {el.text}
+                            >
+                            <div style={{ overflowWrap: 'break-word', width: '100%' }}>
+                              {el.text}
+                            </div>
                           </div>
                         )}
 
@@ -1279,7 +1400,7 @@ export function SlideWorkspace({
             )}
           </div>
 
-          {activeSlide && (
+          {activeSlide && showNotes && (
             <div className="no-print border-t glass-bar px-3 py-1.5 flex items-center gap-2.5">
               <input
                 type="text"
@@ -1308,6 +1429,182 @@ export function SlideWorkspace({
           )}
         </div>
       </div>
+
+      {/* Fullscreen Slide Show Overlay */}
+      {slideShowOpen && slides[slideShowIdx] && (() => {
+        const ssSlide = slides[slideShowIdx];
+        const ssScale = Math.min(
+          (typeof window !== 'undefined' ? window.innerWidth - 48 : 1200) / SLIDE_W,
+          (typeof window !== 'undefined' ? window.innerHeight - 96 : 675) / SLIDE_H
+        );
+        const ssAnim =
+          ssSlide.transition === 'fade'
+            ? 'vox-slide-trans-fade'
+            : ssSlide.transition === 'slide'
+              ? 'vox-slide-trans-slide'
+              : ssSlide.transition === 'zoom'
+                ? 'vox-slide-trans-zoom'
+                : '';
+        return (
+          <div
+            role="dialog"
+            aria-label="Slide Show"
+            className="fixed inset-0 z-[200] bg-slate-950/95 flex flex-col items-center justify-center p-4"
+            onClick={() => {
+              if (slideShowIdx < slides.length - 1) setSlideShowIdx((i) => i + 1);
+            }}
+          >
+            <div
+              key={ssSlide.id}
+              style={{
+                width: SLIDE_W * ssScale,
+                height: SLIDE_H * ssScale,
+              }}
+              className={`relative rounded-lg overflow-hidden shadow-2xl ${ssAnim}`}
+            >
+              <div
+                style={{
+                  width: SLIDE_W,
+                  height: SLIDE_H,
+                  transform: `scale(${ssScale})`,
+                  transformOrigin: 'top left',
+                  backgroundColor: ssSlide.background,
+                }}
+                className="relative"
+              >
+                {ssSlide.elements.map((el) => (
+                  <div
+                    key={el.id}
+                    style={{
+                      position: 'absolute',
+                      left: el.x,
+                      top: el.y,
+                      width: el.w,
+                      height: el.h,
+                      zIndex: el.zIndex,
+                      boxSizing: 'border-box',
+                      backgroundColor: el.type === 'line' ? undefined : el.bgColor,
+                      border:
+                        el.type === 'line'
+                          ? 'none'
+                          : el.borderColor
+                            ? `${el.borderWidth ?? 1.5}px solid ${el.borderColor}`
+                            : undefined,
+                      borderRadius:
+                        el.type === 'circle'
+                          ? '9999px'
+                          : el.borderRadius !== undefined
+                            ? `${el.borderRadius}px`
+                            : el.type === 'callout'
+                              ? '10px'
+                              : '0px',
+                      transform: el.rotation ? `rotate(${el.rotation}deg)` : undefined,
+                      color: el.color || '#09090b',
+                      fontSize: el.fontSize || 20,
+                      fontWeight: el.fontWeight || 'normal',
+                      fontStyle: el.fontStyle || 'normal',
+                      textDecoration: el.textDecoration || 'none',
+                      fontFamily: el.fontFamily,
+                      textAlign: el.textAlign || 'left',
+                      lineHeight: el.lineHeight ?? 1.25,
+                      padding: el.padding
+                        ? `${el.padding[0]}px ${el.padding[1]}px ${el.padding[2]}px ${el.padding[3]}px`
+                        : el.type === 'image' || el.type === 'line' || el.type === 'table'
+                          ? 0
+                          : '8px 10px',
+                      overflow: 'hidden',
+                      whiteSpace: 'pre-wrap',
+                      overflowWrap: 'break-word',
+                    }}
+                  >
+                    {el.type === 'line' ? (
+                      <div
+                        style={{
+                          width: '100%',
+                          height: `${Math.max(2, el.borderWidth ?? 2)}px`,
+                          backgroundColor: el.borderColor || el.color || '#27272a',
+                        }}
+                      />
+                    ) : el.type === 'image' && el.src ? (
+                      <img src={el.src} alt="" className="w-full h-full object-contain" />
+                    ) : el.type === 'table' && el.rows ? (
+                      <table className="w-full h-full border-collapse" style={{ tableLayout: 'fixed' }}>
+                        {el.tableColWidths && (
+                          <colgroup>
+                            {el.tableColWidths.map((pct, ci) => (
+                              <col key={ci} style={{ width: `${pct}%` }} />
+                            ))}
+                          </colgroup>
+                        )}
+                        <tbody>
+                          {el.rows.map((row, ri) => (
+                            <tr key={ri}>
+                              {row.map((cell, ci) => {
+                                const st = el.tableCellStyles?.[ri]?.[ci];
+                                return (
+                                  <td
+                                    key={ci}
+                                    style={{
+                                      border: '1px solid #d4d4d8',
+                                      backgroundColor: st?.bgColor,
+                                      color: st?.color ?? '#09090b',
+                                      fontWeight: st?.bold ? 'bold' : 'normal',
+                                      textAlign: st?.align ?? 'left',
+                                      verticalAlign: st?.vAlign ?? 'middle',
+                                      fontSize: st?.fontSize ? `${st.fontSize}px` : '13px',
+                                      padding: '4px 6px',
+                                    }}
+                                  >
+                                    {cell}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      el.text
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div
+              className="mt-4 flex items-center gap-3 px-4 py-1.5 rounded-full bg-white/15 backdrop-blur-md text-white text-xs"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                disabled={slideShowIdx <= 0}
+                onClick={() => setSlideShowIdx((i) => Math.max(0, i - 1))}
+                className="p-1 rounded hover:bg-white/20 disabled:opacity-35"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="font-mono">
+                {slideShowIdx + 1} / {slides.length}
+              </span>
+              <button
+                type="button"
+                disabled={slideShowIdx >= slides.length - 1}
+                onClick={() => setSlideShowIdx((i) => Math.min(slides.length - 1, i + 1))}
+                className="p-1 rounded hover:bg-white/20 disabled:opacity-35"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSlideShowOpen(false)}
+                className="ml-2 px-2.5 py-0.5 rounded-full bg-rose-500/80 hover:bg-rose-500 inline-flex items-center gap-1"
+              >
+                <X className="h-3.5 w-3.5" /> Exit
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

@@ -12,16 +12,35 @@ export function applyElementProps(item: Y.Map<unknown>, el: SlideElement): void 
   item.set('zIndex', el.zIndex);
   if (el.text !== undefined) item.set('text', el.text);
   if (el.rows !== undefined) item.set('rowsJson', JSON.stringify(el.rows));
+  if (el.tableColWidths !== undefined) {
+    item.set('tableColWidthsJson', JSON.stringify(el.tableColWidths));
+  }
+  if (el.tableCellStyles !== undefined) {
+    item.set('tableCellStylesJson', JSON.stringify(el.tableCellStyles));
+  }
   if (el.fontSize !== undefined) item.set('fontSize', el.fontSize);
   if (el.fontWeight !== undefined) item.set('fontWeight', el.fontWeight);
+  if (el.fontStyle !== undefined) item.set('fontStyle', el.fontStyle);
+  if (el.textDecoration !== undefined) item.set('textDecoration', el.textDecoration);
+  if (el.fontFamily !== undefined) item.set('fontFamily', el.fontFamily);
   if (el.textAlign !== undefined) item.set('textAlign', el.textAlign);
+  if (el.verticalAlign !== undefined) item.set('verticalAlign', el.verticalAlign);
+  if (el.lineHeight !== undefined) item.set('lineHeight', el.lineHeight);
+  if (el.padding !== undefined) item.set('paddingJson', JSON.stringify(el.padding));
   if (el.color !== undefined) item.set('color', el.color);
   if (el.bgColor !== undefined) item.set('bgColor', el.bgColor);
   if (el.borderColor !== undefined) item.set('borderColor', el.borderColor);
+  if (el.borderWidth !== undefined) item.set('borderWidth', el.borderWidth);
+  if (el.borderRadius !== undefined) item.set('borderRadius', el.borderRadius);
+  if (el.rotation !== undefined) item.set('rotation', el.rotation);
   if (el.src !== undefined) item.set('src', el.src);
 }
 
-export function writeSlidesToYDoc(ydoc: Y.Doc, slides: SlideData[]): void {
+export function writeSlidesToYDoc(
+  ydoc: Y.Doc,
+  slides: SlideData[],
+  origin = 'server-seed'
+): void {
   const slideOrder = ydoc.getArray<string>('slideOrder');
   const slidesMap = ydoc.getMap<Y.Map<unknown>>('slidesMap');
 
@@ -39,6 +58,7 @@ export function writeSlidesToYDoc(ydoc: Y.Doc, slides: SlideData[]): void {
       sMap.set('title', slide.title);
       sMap.set('background', slide.background);
       sMap.set('notes', slide.notes);
+      if (slide.transition) sMap.set('transition', slide.transition);
 
       const elOrder = new Y.Array<string>();
       const elMap = new Y.Map<Y.Map<unknown>>();
@@ -55,7 +75,7 @@ export function writeSlidesToYDoc(ydoc: Y.Doc, slides: SlideData[]): void {
       slidesMap.set(slide.id, sMap);
       slideOrder.push([slide.id]);
     }
-  }, 'server-seed');
+  }, origin);
 }
 
 export function readSlidesFromYDoc(ydoc: Y.Doc): SlideData[] {
@@ -83,6 +103,36 @@ export function readSlidesFromYDoc(ydoc: Y.Doc): SlideData[] {
             rows = undefined;
           }
         }
+        let tableColWidths: number[] | undefined;
+        const colWidthsJson = item.get('tableColWidthsJson');
+        if (typeof colWidthsJson === 'string') {
+          try {
+            tableColWidths = JSON.parse(colWidthsJson) as number[];
+          } catch {
+            tableColWidths = undefined;
+          }
+        }
+        let tableCellStyles: SlideElement['tableCellStyles'];
+        const cellStylesJson = item.get('tableCellStylesJson');
+        if (typeof cellStylesJson === 'string') {
+          try {
+            tableCellStyles = JSON.parse(cellStylesJson) as SlideElement['tableCellStyles'];
+          } catch {
+            tableCellStyles = undefined;
+          }
+        }
+        let padding: SlideElement['padding'];
+        const paddingJson = item.get('paddingJson');
+        if (typeof paddingJson === 'string') {
+          try {
+            const parsedPad = JSON.parse(paddingJson) as unknown;
+            if (Array.isArray(parsedPad) && parsedPad.length === 4) {
+              padding = parsedPad.map((v) => Number(v) || 0) as [number, number, number, number];
+            }
+          } catch {
+            padding = undefined;
+          }
+        }
         elements.push({
           id: String(item.get('id') ?? elId),
           type: (item.get('type') as SlideElement['type']) ?? 'text',
@@ -93,13 +143,30 @@ export function readSlidesFromYDoc(ydoc: Y.Doc): SlideData[] {
           zIndex: Number(item.get('zIndex') ?? 1),
           text: item.get('text') !== undefined ? String(item.get('text')) : undefined,
           rows,
+          tableColWidths,
+          tableCellStyles,
           fontSize: item.get('fontSize') !== undefined ? Number(item.get('fontSize')) : undefined,
           fontWeight: (item.get('fontWeight') as 'normal' | 'bold' | undefined) ?? undefined,
+          fontStyle: (item.get('fontStyle') as 'normal' | 'italic' | undefined) ?? undefined,
+          textDecoration:
+            (item.get('textDecoration') as 'none' | 'underline' | undefined) ?? undefined,
+          fontFamily:
+            item.get('fontFamily') !== undefined ? String(item.get('fontFamily')) : undefined,
           textAlign: (item.get('textAlign') as 'left' | 'center' | 'right' | undefined) ?? undefined,
+          verticalAlign:
+            (item.get('verticalAlign') as 'top' | 'middle' | 'bottom' | undefined) ?? undefined,
+          lineHeight:
+            item.get('lineHeight') !== undefined ? Number(item.get('lineHeight')) : undefined,
+          padding,
           color: item.get('color') !== undefined ? String(item.get('color')) : undefined,
           bgColor: item.get('bgColor') !== undefined ? String(item.get('bgColor')) : undefined,
           borderColor:
             item.get('borderColor') !== undefined ? String(item.get('borderColor')) : undefined,
+          borderWidth:
+            item.get('borderWidth') !== undefined ? Number(item.get('borderWidth')) : undefined,
+          borderRadius:
+            item.get('borderRadius') !== undefined ? Number(item.get('borderRadius')) : undefined,
+          rotation: item.get('rotation') !== undefined ? Number(item.get('rotation')) : undefined,
           src: item.get('src') !== undefined ? String(item.get('src')) : undefined,
         });
       }
@@ -112,6 +179,7 @@ export function readSlidesFromYDoc(ydoc: Y.Doc): SlideData[] {
       title: String(sMap.get('title') ?? 'Slide'),
       background: String(sMap.get('background') ?? '#ffffff'),
       notes: String(sMap.get('notes') ?? ''),
+      transition: (sMap.get('transition') as SlideData['transition']) ?? 'none',
       elements,
     });
   }

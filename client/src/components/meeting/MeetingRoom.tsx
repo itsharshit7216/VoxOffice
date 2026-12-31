@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
+  FolderOpen,
   MessageSquare,
   Mic,
   MicOff,
@@ -11,10 +12,12 @@ import {
 } from 'lucide-react';
 import {
   downloadRoomExport,
+  importDocxFile,
+  importPptxFile,
   translateSpeechText,
 } from '@/services/api';
 import { getAudioPreferences } from '@/services/audioPrefs';
-import { RoomRealtimeClient } from '@/services/roomClient';
+import { base64ToBytes, RoomRealtimeClient } from '@/services/roomClient';
 import { ScreenShareManager } from '@/services/screenShare';
 import { getSupabaseAccessToken, supabase } from '@/services/supabase';
 import { type AudioDeviceInfo, VoiceEngine } from '@/services/voiceEngine';
@@ -38,11 +41,13 @@ import {
   getFileShareSettings,
   isFileController,
 } from '@/lib/permissions';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { AddPeopleDialog } from './AddPeopleDialog';
 import { ChatPanel } from './ChatPanel';
 import { HostControllerPanel } from './HostControllerPanel';
 import { MeetingBottomBar, type MoreMenuAction } from './MeetingBottomBar';
+import { MeetingFilesPanel } from './MeetingFilesPanel';
 import { type ActiveMeetingModal, MeetingModals } from './MeetingModals';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { SlideWorkspace } from './SlideWorkspace';
@@ -107,7 +112,7 @@ export function MeetingRoom({
   const [room, setRoom] = useState<RoomSnapshot>(initialRoom);
   const [selfId, setSelfId] = useState(initialParticipantId);
   const [stageMode, setStageMode] = useState<'users' | 'screen' | 'doc' | 'slides'>('users');
-  const [rightTab, setRightTab] = useState<'host' | 'participants' | 'chat'>('participants');
+  const [rightTab, setRightTab] = useState<'host' | 'participants' | 'chat' | 'files'>('participants');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [followPresenter, setFollowPresenter] = useState(true);
   const [connStatus, setConnStatus] = useState<
@@ -152,6 +157,7 @@ export function MeetingRoom({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [supabaseToken, setSupabaseToken] = useState('');
   const [exportingFormat, setExportingFormat] = useState<'docx' | 'pptx' | null>(null);
+  const [importingFileWs, setImportingFileWs] = useState<'doc' | 'slides' | null>(null);
   const [docResolvedSignal, setDocResolvedSignal] = useState(0);
   const [slidesResolvedSignal, setSlidesResolvedSignal] = useState(0);
 
@@ -430,6 +436,11 @@ export function MeetingRoom({
           else setSlidesResolvedSignal((n) => n + 1);
         }
       },
+      onActiveFileOpened: ({ workspace, title }) => {
+        setStageMode(workspace);
+        setFollowPresenter(false);
+        pushNotice('info', `Opened "${title}".`);
+      },
       onHostNotice: (n) => pushNotice(n.level, n.message),
       onReaction: (reaction) => {
         setReactions((prev) => [...prev.slice(-8), reaction]);
@@ -632,6 +643,9 @@ export function MeetingRoom({
   const slidesPendingChanges = allPendingChanges.filter((c) => c.workspace === 'slides');
   const docUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'doc').length;
   const slidesUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'slides').length;
+  const meetingFiles = room.meetingFiles ?? [];
+  const activeDocFile = meetingFiles.find((f) => f.id === room.presenter.activeDocFileId);
+  const activeSlidesFile = meetingFiles.find((f) => f.id === room.presenter.activeSlidesFileId);
 
   const getRestrictedReason = (workspace: 'doc' | 'slides'): string | undefined => {
     const wsSettings = workspace === 'doc' ? docShareSettings : slidesShareSettings;
@@ -777,7 +791,46 @@ export function MeetingRoom({
     }
   }, [isController, rightTab]);
 
-  const handleToggleDrawerTab = (tab: 'host' | 'participants' | 'chat') => {
+  const handleImportFileFromPanel = useCallback(
+    async (workspace: 'doc' | 'slides', file: File) => {
+      const MAX_BYTES = 10 * 1024 * 1024;
+      if (file.size > MAX_BYTES) {
+        pushNotice('error', 'File exceeds the 10 MB size limit.');
+        return;
+      }
+      setImportingFileWs(workspace);
+      try {
+        if (workspace === 'doc') {
+          const res = await importDocxFile(room.code, token, file);
+          if (res.docUpdateBase64) {
+            clientRef.current?.applyRemoteDocUpdate(base64ToBytes(res.docUpdateBase64));
+          }
+          setStageMode('doc');
+          pushNotice(
+            'info',
+            `Saved "${res.fileTitle || file.name}" to Files. You are its Controller.`
+          );
+        } else {
+          const res = await importPptxFile(room.code, token, file);
+          if (res.slidesUpdateBase64) {
+            clientRef.current?.applyRemoteSlidesUpdate(base64ToBytes(res.slidesUpdateBase64));
+          }
+          setStageMode('slides');
+          pushNotice(
+            'info',
+            `Saved "${res.fileTitle || file.name}" to Files. You are its Controller.`
+          );
+        }
+      } catch (err) {
+        pushNotice('error', err instanceof Error ? err.message : 'Failed to import file');
+      } finally {
+        setImportingFileWs(null);
+      }
+    },
+    [room.code, token, pushNotice]
+  );
+
+  const handleToggleDrawerTab = (tab: 'host' | 'participants' | 'chat' | 'files') => {
     if (tab === 'host' && !isController) return;
     if (drawerOpen && rightTab === tab) {
       setDrawerOpen(false);
@@ -915,92 +968,108 @@ export function MeetingRoom({
           )}
 
           {stageMode === 'slides' && client && (
-            <SlideWorkspace
-              client={client}
-              roomCode={room.code}
-              token={token}
-              authToken={supabaseToken}
-              selfId={selfId}
-              canEdit={canEditSlides}
-              isSlidesLocked={room.policies.slidesLocked}
-              isPresenterOrHost={isPresenterOrHost}
-              presenter={room.presenter}
-              presenterName={presenterParticipant?.name || 'Host'}
-              followPresenter={followPresenter}
-              lockFreeRoam={room.policies.lockFreeRoam}
-              onToggleFollow={setFollowPresenter}
-              isSharingFile={Boolean(
-                room.presenter.isSharing &&
-                  room.presenter.activeWorkspace === 'slides' &&
-                  isSlidesController
-              )}
-              isController={isSlidesController}
-              controllerName={slidesOtherControllerName || slidesController?.controllerName}
-              commitVersion={room.presenter.slidesCommitVersion ?? 0}
-              resolvedSignal={slidesResolvedSignal}
-              undoCount={slidesUndoCount}
-              canPropose={canProposeSlides}
-              restrictedReason={getRestrictedReason('slides')}
-              shareSettings={slidesShareSettings}
-              participants={room.participants}
-              pendingChanges={slidesPendingChanges}
-              onShareWindow={(slideIndex) => handleShareCurrentFile('slides', slideIndex)}
-              onStopShareWindow={() => handleStopShareCurrentFile('slides')}
-              onUpdateShareSettings={(next) =>
-                clientRef.current?.sendUpdateShareSettings(next, 'slides')
-              }
-              onReviewChange={(changeId, decision, options) =>
-                clientRef.current?.sendReviewFileChange(changeId, decision, options)
-              }
-              onProposeChange={(summary, bytes, baseVersion) =>
-                clientRef.current?.sendProposeFileChange('slides', summary, bytes, baseVersion)
-              }
-              onUndoLastCommit={() => clientRef.current?.sendUndoLastCommit('slides')}
-              laserCursors={laserCursors}
-              onNotice={pushNotice}
-            />
+            <ErrorBoundary label="Slides editor">
+              <SlideWorkspace
+                client={client}
+                roomCode={room.code}
+                token={token}
+                authToken={supabaseToken}
+                selfId={selfId}
+                canEdit={canEditSlides}
+                isSlidesLocked={room.policies.slidesLocked}
+                isPresenterOrHost={isPresenterOrHost}
+                presenter={room.presenter}
+                presenterName={presenterParticipant?.name || 'Host'}
+                followPresenter={followPresenter}
+                lockFreeRoam={room.policies.lockFreeRoam}
+                onToggleFollow={setFollowPresenter}
+                isSharingFile={Boolean(
+                  room.presenter.isSharing &&
+                    room.presenter.activeWorkspace === 'slides' &&
+                    isSlidesController
+                )}
+                isController={isSlidesController}
+                controllerName={slidesOtherControllerName || slidesController?.controllerName}
+                commitVersion={room.presenter.slidesCommitVersion ?? 0}
+                resolvedSignal={slidesResolvedSignal}
+                undoCount={slidesUndoCount}
+                canPropose={canProposeSlides}
+                restrictedReason={getRestrictedReason('slides')}
+                shareSettings={slidesShareSettings}
+                participants={room.participants}
+                pendingChanges={slidesPendingChanges}
+                onShareWindow={(slideIndex) => handleShareCurrentFile('slides', slideIndex)}
+                onStopShareWindow={() => handleStopShareCurrentFile('slides')}
+                onUpdateShareSettings={(next) =>
+                  clientRef.current?.sendUpdateShareSettings(next, 'slides')
+                }
+                onReviewChange={(changeId, decision, options) =>
+                  clientRef.current?.sendReviewFileChange(changeId, decision, options)
+                }
+                onProposeChange={(summary, bytes, baseVersion) =>
+                  clientRef.current?.sendProposeFileChange('slides', summary, bytes, baseVersion)
+                }
+                onUndoLastCommit={() => clientRef.current?.sendUndoLastCommit('slides')}
+                laserCursors={laserCursors}
+                activeFileTitle={activeSlidesFile?.title}
+                onOpenFiles={() => {
+                  setRightTab('files');
+                  setDrawerOpen(true);
+                }}
+                canUseTools={canUseTools}
+                onNotice={pushNotice}
+              />
+            </ErrorBoundary>
           )}
 
           {stageMode === 'doc' && client && (
-            <WordWorkspace
-              client={client}
-              roomCode={room.code}
-              token={token}
-              authToken={supabaseToken}
-              selfId={selfId}
-              selfName={self.name}
-              selfColor={self.color}
-              canEdit={canEditDoc}
-              canPropose={canProposeDoc}
-              isController={isDocController}
-              controllerName={docOtherControllerName || docController?.controllerName}
-              commitVersion={room.presenter.docCommitVersion ?? 0}
-              resolvedSignal={docResolvedSignal}
-              undoCount={docUndoCount}
-              isDocLocked={room.policies.docLocked}
-              restrictedReason={getRestrictedReason('doc')}
-              isSharingFile={Boolean(
-                room.presenter.isSharing &&
-                  room.presenter.activeWorkspace === 'doc' &&
-                  isDocController
-              )}
-              shareSettings={docShareSettings}
-              participants={room.participants}
-              pendingChanges={docPendingChanges}
-              onShareWindow={() => handleShareCurrentFile('doc')}
-              onStopShareWindow={() => handleStopShareCurrentFile('doc')}
-              onUpdateShareSettings={(next) =>
-                clientRef.current?.sendUpdateShareSettings(next, 'doc')
-              }
-              onReviewChange={(changeId, decision, options) =>
-                clientRef.current?.sendReviewFileChange(changeId, decision, options)
-              }
-              onProposeChange={(summary, bytes, baseVersion) =>
-                clientRef.current?.sendProposeFileChange('doc', summary, bytes, baseVersion)
-              }
-              onUndoLastCommit={() => clientRef.current?.sendUndoLastCommit('doc')}
-              onNotice={pushNotice}
-            />
+            <ErrorBoundary label="Word editor">
+              <WordWorkspace
+                client={client}
+                roomCode={room.code}
+                token={token}
+                authToken={supabaseToken}
+                selfId={selfId}
+                selfName={self.name}
+                selfColor={self.color}
+                canEdit={canEditDoc}
+                canPropose={canProposeDoc}
+                isController={isDocController}
+                controllerName={docOtherControllerName || docController?.controllerName}
+                commitVersion={room.presenter.docCommitVersion ?? 0}
+                resolvedSignal={docResolvedSignal}
+                undoCount={docUndoCount}
+                isDocLocked={room.policies.docLocked}
+                restrictedReason={getRestrictedReason('doc')}
+                isSharingFile={Boolean(
+                  room.presenter.isSharing &&
+                    room.presenter.activeWorkspace === 'doc' &&
+                    isDocController
+                )}
+                shareSettings={docShareSettings}
+                participants={room.participants}
+                pendingChanges={docPendingChanges}
+                onShareWindow={() => handleShareCurrentFile('doc')}
+                onStopShareWindow={() => handleStopShareCurrentFile('doc')}
+                onUpdateShareSettings={(next) =>
+                  clientRef.current?.sendUpdateShareSettings(next, 'doc')
+                }
+                onReviewChange={(changeId, decision, options) =>
+                  clientRef.current?.sendReviewFileChange(changeId, decision, options)
+                }
+                onProposeChange={(summary, bytes, baseVersion) =>
+                  clientRef.current?.sendProposeFileChange('doc', summary, bytes, baseVersion)
+                }
+                onUndoLastCommit={() => clientRef.current?.sendUndoLastCommit('doc')}
+                activeFileTitle={activeDocFile?.title}
+                onOpenFiles={() => {
+                  setRightTab('files');
+                  setDrawerOpen(true);
+                }}
+                canUseTools={canUseTools}
+                onNotice={pushNotice}
+              />
+            </ErrorBoundary>
           )}
 
           {/* Live Reactions Overlay */}
@@ -1117,51 +1186,63 @@ export function MeetingRoom({
           )}
         </section>
 
-        {/* Right Slide-Over Panel (Opened via People / Chat / Host buttons) */}
+        {/* Right Slide-Over Panel (Opened via People / Chat / Files / Host buttons) */}
         {drawerOpen && (
           <aside className="no-print w-80 border-l glass-bar flex flex-col min-h-0 shrink-0">
             <div className="flex items-center border-b border-white/30">
-              <div className={`grid flex-1 ${isController ? 'grid-cols-3' : 'grid-cols-2'}`}>
+              <div className={`grid flex-1 ${isController ? 'grid-cols-4' : 'grid-cols-3'}`}>
+                <button
+                  type="button"
+                  onClick={() => setRightTab('files')}
+                  className={`py-2.5 text-[11px] font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                    rightTab === 'files'
+                      ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
+                      : 'border-transparent text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Files ({meetingFiles.length})
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setRightTab('participants')}
-                  className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                  className={`py-2.5 text-[11px] font-medium flex items-center justify-center gap-1 border-b-2 transition ${
                     rightTab === 'participants'
                       ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
                       : 'border-transparent text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   <Users className="h-3.5 w-3.5" />
-                  People ({activeParticipants.length})
+                  {activeParticipants.length}
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setRightTab('chat')}
-                  className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                  className={`py-2.5 text-[11px] font-medium flex items-center justify-center gap-1 border-b-2 transition ${
                     rightTab === 'chat'
                       ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
                       : 'border-transparent text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   <MessageSquare className="h-3.5 w-3.5" />
-                  Chat ({room.chat.length})
+                  {room.chat.length}
                 </button>
 
                 {isController && (
                   <button
                     type="button"
                     onClick={() => setRightTab('host')}
-                    className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                    className={`py-2.5 text-[11px] font-medium flex items-center justify-center gap-1 border-b-2 transition ${
                       rightTab === 'host'
                         ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
                         : 'border-transparent text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     <Shield className="h-3.5 w-3.5" />
-                    Host
                     {pendingCount > 0 && (
-                      <span className="px-1.5 rounded-full text-[10px] glass-btn-primary text-white font-semibold">
+                      <span className="px-1 rounded-full text-[9px] glass-btn-primary text-white font-semibold">
                         {pendingCount}
                       </span>
                     )}
@@ -1179,6 +1260,23 @@ export function MeetingRoom({
             </div>
 
             <div className="flex-1 min-h-0">
+              {client && rightTab === 'files' && (
+                <MeetingFilesPanel
+                  files={meetingFiles}
+                  presenter={room.presenter}
+                  self={self}
+                  canUseTools={canUseTools}
+                  docLocked={room.policies.docLocked}
+                  slidesLocked={room.policies.slidesLocked}
+                  pendingChanges={allPendingChanges}
+                  importingWorkspace={importingFileWs}
+                  onCreateFile={(ws, title) => client.createMeetingFile(ws, title)}
+                  onOpenFile={(fileId) => client.openMeetingFile(fileId)}
+                  onRenameFile={(fileId, title) => client.renameMeetingFile(fileId, title)}
+                  onDeleteFile={(fileId) => client.deleteMeetingFile(fileId)}
+                  onImportFile={(ws, file) => void handleImportFileFromPanel(ws, file)}
+                />
+              )}
               {client && rightTab === 'participants' && (
                 <ParticipantsPanel
                   client={client}
@@ -1221,6 +1319,7 @@ export function MeetingRoom({
           drawerOpen={drawerOpen}
           participantCount={activeParticipants.length}
           chatCount={room.chat.length}
+          filesCount={meetingFiles.length}
           pendingCount={pendingCount}
           isController={isController}
           onToggleMic={toggleMic}

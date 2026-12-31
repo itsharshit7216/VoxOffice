@@ -232,4 +232,132 @@ describe('DOCX import to Yjs', () => {
     await assert.rejects(() => importDocxToYDoc(buffer, ydoc), /No readable text or images/);
     assert.ok(ydoc.getXmlFragment('default').toString().includes('Keep me'));
   });
+
+  it('keeps only row 0 as tableHeader when every row is marked tblHeader', async () => {
+    const doc = new Document({
+      sections: [
+        {
+          children: [
+            new Table({
+              rows: [
+                new TableRow({
+                  tableHeader: true,
+                  children: [
+                    new TableCell({ children: [new Paragraph('Author')] }),
+                    new TableCell({ children: [new Paragraph('Purpose')] }),
+                  ],
+                }),
+                new TableRow({
+                  tableHeader: true,
+                  children: [
+                    new TableCell({ children: [new Paragraph('Gui et al.')] }),
+                    new TableCell({ children: [new Paragraph('Evaluate models')] }),
+                  ],
+                }),
+                new TableRow({
+                  tableHeader: true,
+                  children: [
+                    new TableCell({ children: [new Paragraph('Lee et al.')] }),
+                    new TableCell({ children: [new Paragraph('Compare prompts')] }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        },
+      ],
+    });
+    const buffer = await Packer.toBuffer(doc);
+    const ydoc = new Y.Doc();
+    await importDocxToYDoc(buffer, ydoc);
+
+    const table = ydoc.getXmlFragment('default').get(0);
+    assert.equal(table.nodeName, 'table');
+    const rows = table.toArray();
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].toArray().every((c) => c.nodeName === 'tableHeader'));
+    assert.ok(rows[1].toArray().every((c) => c.nodeName === 'tableCell'));
+    assert.ok(rows[2].toArray().every((c) => c.nodeName === 'tableCell'));
+  });
+
+  it('preserves table colwidth fit, shading, verticalAlign, colspan, and paragraph alignment', async () => {
+    const JSZip = (await import('jszip')).default;
+    const zip = new JSZip();
+    zip.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+        <Default Extension="xml" ContentType="application/xml"/>
+        <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      </Types>`
+    );
+    zip.file(
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+      </Relationships>`
+    );
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p>
+            <w:pPr><w:jc w:val="center"/></w:pPr>
+            <w:r><w:rPr><w:color w:val="1D4ED8"/><w:sz w:val="32"/></w:rPr><w:t>Centered Title</w:t></w:r>
+          </w:p>
+          <w:tbl>
+            <w:tblGrid>
+              <w:gridCol w:w="2000"/>
+              <w:gridCol w:w="6000"/>
+              <w:gridCol w:w="4000"/>
+            </w:tblGrid>
+            <w:tr>
+              <w:tc>
+                <w:tcPr><w:shd w:val="clear" w:fill="1F4E79"/><w:vAlign w:val="center"/></w:tcPr>
+                <w:p><w:r><w:rPr><w:color w:val="FFFFFF"/><w:b/></w:rPr><w:t>Header</w:t></w:r></w:p>
+              </w:tc>
+              <w:tc>
+                <w:tcPr><w:gridSpan w:val="2"/><w:shd w:val="clear" w:fill="1F4E79"/></w:tcPr>
+                <w:p><w:r><w:rPr><w:color w:val="FFFFFF"/><w:b/></w:rPr><w:t>Spanning</w:t></w:r></w:p>
+              </w:tc>
+            </w:tr>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+        </w:body>
+      </w:document>`
+    );
+
+    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+    const ydoc = new Y.Doc();
+    await importDocxToYDoc(buffer, ydoc);
+
+    const frag = ydoc.getXmlFragment('default');
+    const titleP = frag.get(0);
+    assert.equal(titleP.getAttribute('textAlign'), 'center');
+    const titleDelta = titleP.get(0).toDelta();
+    assert.deepEqual(titleDelta[0].attributes.textStyle, { color: '#1d4ed8', fontSize: '16pt' });
+
+    const table = frag.get(1);
+    const headerRow = table.get(0);
+    const h0 = headerRow.get(0);
+    const h1 = headerRow.get(1);
+    assert.equal(h0.nodeName, 'tableHeader');
+    assert.equal(h0.getAttribute('bgColor'), '#1f4e79');
+    assert.equal(h0.getAttribute('verticalAlign'), 'middle');
+    assert.equal(h1.getAttribute('colspan'), 2);
+
+    const row1 = table.get(1);
+    assert.ok(row1.toArray().every((c) => c.nodeName === 'tableCell'));
+    const widths = row1.toArray().map((c) => c.getAttribute('colwidth')[0]);
+    const total = widths.reduce((a, b) => a + b, 0);
+    assert.ok(total <= 760 && total > 700, `expected fitted width <= 760, got ${total}`);
+    assert.ok(widths[1] > widths[2] && widths[2] > widths[0]);
+  });
 });

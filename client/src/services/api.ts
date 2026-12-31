@@ -389,7 +389,12 @@ export async function importDocxFile(
   code: string,
   roomToken: string,
   file: File
-): Promise<{ blocksCount: number; docUpdateBase64?: string }> {
+): Promise<{
+  blocksCount: number;
+  docUpdateBase64?: string;
+  fileId?: string;
+  fileTitle?: string;
+}> {
   const form = new FormData();
   form.append('file', file);
   const sbToken = (await getSupabaseAccessToken()) || '';
@@ -407,7 +412,12 @@ export async function importPptxFile(
   code: string,
   roomToken: string,
   file: File
-): Promise<{ slidesCount: number }> {
+): Promise<{
+  slidesCount: number;
+  slidesUpdateBase64?: string;
+  fileId?: string;
+  fileTitle?: string;
+}> {
   const form = new FormData();
   form.append('file', file);
   const sbToken = (await getSupabaseAccessToken()) || '';

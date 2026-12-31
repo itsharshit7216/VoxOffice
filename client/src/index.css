@@ -222,7 +222,9 @@
   min-height: 780px;
   color: #09090b;
   font-size: 15px;
-  line-height: 1.65;
+  line-height: 1.6;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .vox-doc-editor .ProseMirror h1 {
@@ -253,7 +255,7 @@
 }
 
 .vox-doc-editor .ProseMirror p {
-  margin-bottom: 0.65rem;
+  margin-bottom: 0.55rem;
 }
 
 .vox-doc-editor .ProseMirror ul {
@@ -280,25 +282,81 @@
   color: #27272a;
 }
 
-.vox-doc-editor .ProseMirror table {
+.vox-doc-editor .ProseMirror .tableWrapper {
   width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.9rem 0;
+}
+
+.vox-doc-editor .ProseMirror table {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  table-layout: fixed;
   border-collapse: collapse;
   margin: 1rem 0;
-  font-size: 0.9rem;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.vox-doc-editor .ProseMirror .tableWrapper > table {
+  margin: 0;
 }
 
 .vox-doc-editor .ProseMirror th,
 .vox-doc-editor .ProseMirror td {
   border: 1px solid #d4d4d8;
-  padding: 0.5rem 0.75rem;
+  padding: 0.42rem 0.55rem;
   vertical-align: top;
-  min-width: 80px;
+  min-width: 0 !important;
+  overflow-wrap: break-word;
+  word-break: normal;
+  text-align: left;
+  font-weight: 400;
 }
 
 .vox-doc-editor .ProseMirror th {
   background-color: #f4f4f5;
   font-weight: 600;
   color: #09090b;
+  text-align: left;
+}
+
+.vox-doc-editor .ProseMirror table[data-borderless='true'] th,
+.vox-doc-editor .ProseMirror table[data-borderless='true'] td {
+  border-color: transparent;
+  background-color: transparent;
+}
+
+.vox-doc-editor .ProseMirror th p,
+.vox-doc-editor .ProseMirror td p {
+  margin-bottom: 0.25rem;
+}
+
+.vox-doc-editor .ProseMirror th p:last-child,
+.vox-doc-editor .ProseMirror td p:last-child {
+  margin-bottom: 0;
+}
+
+.vox-doc-editor .ProseMirror table:has(tr > :nth-child(5)) {
+  font-size: 0.78rem;
+  line-height: 1.38;
+}
+
+.vox-doc-editor .ProseMirror table:has(tr > :nth-child(5)) th,
+.vox-doc-editor .ProseMirror table:has(tr > :nth-child(5)) td {
+  padding: 0.34rem 0.42rem;
+}
+
+.vox-doc-editor .ProseMirror table:has(tr > :nth-child(7)) {
+  font-size: 0.7rem;
+  line-height: 1.32;
+}
+
+.vox-doc-editor .ProseMirror table:has(tr > :nth-child(7)) th,
+.vox-doc-editor .ProseMirror table:has(tr > :nth-child(7)) td {
+  padding: 0.26rem 0.32rem;
 }
 
 .vox-doc-editor .ProseMirror img {
@@ -416,6 +474,76 @@
   }
 }
 
+.vox-doc-editor .ProseMirror a {
+  color: #2563eb;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.vox-doc-editor .ProseMirror .vox-page-break {
+  margin: 1.5rem 0;
+  border-top: 2px dashed #a1a1aa;
+  text-align: center;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #71717a;
+  padding-top: 0.25rem;
+  user-select: none;
+}
+
+.vox-doc-editor .ProseMirror .selectedCell {
+  background-color: rgba(124, 93, 250, 0.14) !important;
+}
+
+.vox-doc-columns-2 .ProseMirror {
+  column-count: 2;
+  column-gap: 2rem;
+}
+
+.vox-doc-columns-3 .ProseMirror {
+  column-count: 3;
+  column-gap: 1.5rem;
+}
+
+@keyframes voxSlideFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes voxSlidePush {
+  from {
+    opacity: 0.4;
+    transform: translateX(36px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes voxSlideZoom {
+  from {
+    opacity: 0.35;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+.vox-slide-trans-fade {
+  animation: voxSlideFade 0.38s ease-out;
+}
+.vox-slide-trans-slide {
+  animation: voxSlidePush 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.vox-slide-trans-zoom {
+  animation: voxSlideZoom 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 /* Clean Chromium PDF Printing */
 @media print {
   body {
@@ -432,5 +560,13 @@
     padding: 0 !important;
     width: 100% !important;
     max-width: none !important;
+  }
+  .vox-page-break {
+    page-break-after: always;
+    border: none !important;
+    color: transparent !important;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 }

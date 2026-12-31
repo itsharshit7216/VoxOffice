@@ -11,6 +11,7 @@ import {
 import { RotateCcw, Shield, X } from 'lucide-react';
 import { AppSidebar } from '@/components/layout/AppSidebar';
 import { MeetingRoom } from '@/components/meeting/MeetingRoom';
+import { ErrorBoundary } from '@/components/ui/ErrorBoundary';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
 import { LoaderOne } from '@/components/ui/loader';
 import {
@@ -444,21 +445,28 @@ function RoomRouteView({
   }
 
   return (
-    <MeetingRoom
-      token={activeSession.token}
-      initialParticipantId={activeSession.participantId}
-      initialRoom={activeSession.room}
-      onLeaveRoom={() => {
-        setJoinedRoomCode(null);
-        onLeftMeeting({
-          code: activeSession.room.code,
-          title: activeSession.room.title,
-          leftAt: Date.now(),
-        });
-        onClearSession(cleanCode);
-        navigate('/');
+    <ErrorBoundary
+      label="Meeting room"
+      onReset={() => {
+        setJoinedRoomCode(cleanCode);
       }}
-    />
+    >
+      <MeetingRoom
+        token={activeSession.token}
+        initialParticipantId={activeSession.participantId}
+        initialRoom={activeSession.room}
+        onLeaveRoom={() => {
+          setJoinedRoomCode(null);
+          onLeftMeeting({
+            code: activeSession.room.code,
+            title: activeSession.room.title,
+            leftAt: Date.now(),
+          });
+          onClearSession(cleanCode);
+          navigate('/');
+        }}
+      />
+    </ErrorBoundary>
   );
 }
 

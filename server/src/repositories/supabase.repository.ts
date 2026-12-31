@@ -3,10 +3,13 @@ import type { Database, Json } from '../types/database.types.js';
 import type {
   AuditEntry,
   ChatMessage,
+  MeetingFileMeta,
   Participant,
   PresenterState,
   Role,
   RoomPolicies,
+  SharedFileEditSettings,
+  WorkspaceTab,
 } from '../types/index.js';
 
 export type SbClient = SupabaseClient<Database>;
@@ -344,6 +347,80 @@ export async function loadYjsSnapshot(
       ? new Uint8Array(Buffer.from(data.slides_state_b64, 'base64'))
       : new Uint8Array(),
   };
+}
+
+export interface DbMeetingFileRecord extends MeetingFileMeta {
+  stateBytes: Uint8Array;
+}
+
+export async function loadMeetingFiles(
+  sb: SbClient,
+  roomId: string
+): Promise<DbMeetingFileRecord[]> {
+  const { data, error } = await sb
+    .from('meeting_files')
+    .select('*')
+    .eq('room_id', roomId)
+    .order('created_at', { ascending: true });
+  if (error || !data) return [];
+
+  return data.map((r) => ({
+    id: r.id,
+    roomId: r.room_id,
+    workspace: (r.workspace === 'slides' ? 'slides' : 'doc') as WorkspaceTab,
+    title: r.title,
+    ownerId: r.owner_participant_id,
+    ownerAuthUserId: r.owner_user_id,
+    ownerName: r.owner_name,
+    controllerId: r.controller_participant_id,
+    controllerAuthUserId: r.controller_user_id,
+    controllerName: r.controller_name,
+    shareSettings: r.share_settings_json as unknown as SharedFileEditSettings,
+    stateBytes: r.state_b64
+      ? new Uint8Array(Buffer.from(r.state_b64, 'base64'))
+      : new Uint8Array(),
+    createdAt: new Date(r.created_at).getTime(),
+    updatedAt: new Date(r.updated_at).getTime(),
+  }));
+}
+
+export async function upsertMeetingFile(
+  sb: SbClient,
+  file: DbMeetingFileRecord
+): Promise<void> {
+  const { error } = await sb.from('meeting_files').upsert(
+    {
+      id: file.id,
+      room_id: file.roomId,
+      workspace: file.workspace,
+      title: file.title,
+      state_b64: Buffer.from(file.stateBytes).toString('base64'),
+      owner_participant_id: file.ownerId,
+      owner_user_id: file.ownerAuthUserId,
+      owner_name: file.ownerName,
+      controller_participant_id: file.controllerId,
+      controller_user_id: file.controllerAuthUserId,
+      controller_name: file.controllerName,
+      share_settings_json: file.shareSettings as unknown as NonNullable<Json>,
+      created_at: new Date(file.createdAt).toISOString(),
+      updated_at: new Date(file.updatedAt).toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+  if (error) console.error('[Supabase] upsertMeetingFile failed:', error.message);
+}
+
+export async function deleteMeetingFileById(
+  sb: SbClient,
+  roomId: string,
+  fileId: string
+): Promise<void> {
+  const { error } = await sb
+    .from('meeting_files')
+    .delete()
+    .eq('id', fileId)
+    .eq('room_id', roomId);
+  if (error) console.error('[Supabase] deleteMeetingFileById failed:', error.message);
 }
 
 export async function insertChatMessage(
