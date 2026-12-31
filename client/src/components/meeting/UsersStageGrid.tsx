@@ -149,15 +149,16 @@ export function UsersStageGrid({
   pinnedUserId,
   onTogglePin,
 }: UsersStageGridProps) {
-  const ordered = [...participants].sort((a, b) => {
-    if (a.online !== b.online) return a.online ? -1 : 1;
-    if (a.id === pinnedUserId) return -1;
-    if (b.id === pinnedUserId) return 1;
-    if (a.isSpeaking !== b.isSpeaking) return a.isSpeaking ? -1 : 1;
-    if (a.id === selfId) return -1;
-    if (b.id === selfId) return 1;
-    return a.joinedAt - b.joinedAt;
-  });
+  const ordered = participants
+    .filter((p) => p.online || p.id === selfId)
+    .sort((a, b) => {
+      if (a.id === pinnedUserId) return -1;
+      if (b.id === pinnedUserId) return 1;
+      if (a.isSpeaking !== b.isSpeaking) return a.isSpeaking ? -1 : 1;
+      if (a.id === selfId) return -1;
+      if (b.id === selfId) return 1;
+      return a.joinedAt - b.joinedAt;
+    });
 
   if (ordered.length === 0) {
     return (

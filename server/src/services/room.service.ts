@@ -442,6 +442,69 @@ function publishPresenceState(room: RoomRuntime, participant: Participant, onlin
   });
 }
 
+export function markParticipantOffline(
+  room: Pick<RoomRuntime, 'participants' | 'connections' | 'remoteOnline'>,
+  userId: string,
+  options?: { clearRemote?: boolean }
+): Participant | null {
+  room.connections?.delete(userId);
+  if (options?.clearRemote) {
+    room.remoteOnline?.delete(userId);
+  }
+  const current = room.participants.get(userId);
+  if (!current) return null;
+  const stillOnline = options?.clearRemote ? false : isParticipantOnline(room, userId);
+  current.online = stillOnline;
+  if (!stillOnline) {
+    current.isSpeaking = false;
+    current.audioLevel = 0;
+    current.isMuted = true;
+    current.handRaised = false;
+    current.handRaisedAt = null;
+  }
+  return current;
+}
+
+function disconnectParticipant(
+  room: RoomRuntime,
+  userId: string,
+  expectedConn?: ActiveConnection,
+  options?: { explicitLeave?: boolean }
+): void {
+  const activeConn = room.connections.get(userId);
+  if (expectedConn && activeConn !== expectedConn) return;
+  if (!expectedConn && !activeConn && !options?.explicitLeave) return;
+
+  const conn = activeConn ?? expectedConn;
+  const current = markParticipantOffline(room, userId, {
+    clearRemote: Boolean(options?.explicitLeave),
+  });
+  if (conn && conn.docAwarenessIds.size > 0) {
+    awarenessProtocol.removeAwarenessStates(
+      room.docAwareness,
+      Array.from(conn.docAwarenessIds),
+      null
+    );
+  }
+  if (conn && conn.slidesAwarenessIds.size > 0) {
+    awarenessProtocol.removeAwarenessStates(
+      room.slidesAwareness,
+      Array.from(conn.slidesAwarenessIds),
+      null
+    );
+  }
+  if (current) {
+    publishPresenceState(room, current, false);
+  }
+  for (const other of room.connections.values()) {
+    sendJson(other.ws, { type: 'PEER_LEFT', userId });
+  }
+  broadcastRoomSnapshot(room);
+  if (room.status === 'ACTIVE' && !hasAnyConnectedParticipant(room)) {
+    scheduleEmptyRoomClose(room);
+  }
+}
+
 // Periodically renew presence heartbeats so remote instances do not expire active peers after 45s.
 const remotePresenceHeartbeat = setInterval(() => {
   for (const room of activeRooms.values()) {
@@ -1911,44 +1974,7 @@ export async function handleActiveSocketConnection(
   });
 
   ws.on('close', () => {
-    const activeConn = room.connections.get(participant.id);
-    if (activeConn === conn) {
-      room.connections.delete(participant.id);
-      const current = room.participants.get(participant.id);
-      const stillOnline = isParticipantOnline(room, participant.id);
-      if (current) {
-        current.online = stillOnline;
-        if (!stillOnline) {
-          current.isSpeaking = false;
-          current.audioLevel = 0;
-          current.isMuted = true;
-        }
-      }
-      if (conn.docAwarenessIds.size > 0) {
-        awarenessProtocol.removeAwarenessStates(
-          room.docAwareness,
-          Array.from(conn.docAwarenessIds),
-          null
-        );
-      }
-      if (conn.slidesAwarenessIds.size > 0) {
-        awarenessProtocol.removeAwarenessStates(
-          room.slidesAwareness,
-          Array.from(conn.slidesAwarenessIds),
-          null
-        );
-      }
-      if (current) {
-        publishPresenceState(room, current, false);
-      }
-      for (const other of room.connections.values()) {
-        sendJson(other.ws, { type: 'PEER_LEFT', userId: participant.id });
-      }
-      broadcastRoomSnapshot(room);
-      if (room.status === 'ACTIVE' && !hasAnyConnectedParticipant(room)) {
-        scheduleEmptyRoomClose(room);
-      }
-    }
+    disconnectParticipant(room, participant.id, conn);
   });
 }
 
@@ -1984,6 +2010,12 @@ async function handleJsonClientMessage(
       broadcastRoomSnapshot(room);
     }
     void publishRoomEvent(room.id, { eventType: 'PARTICIPANTS_SYNC_REQUEST' });
+    return;
+  }
+
+  if (type === 'LEAVE_MEETING') {
+    disconnectParticipant(room, actor.id, undefined, { explicitLeave: true });
+    ws.close(1000, 'Left meeting');
     return;
   }
 

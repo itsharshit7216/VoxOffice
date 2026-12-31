@@ -337,10 +337,33 @@ export function MeetingRoom({
         });
       },
       onPeerJoined: (peerId) => {
+        setRoom((prev) => ({
+          ...prev,
+          participants: prev.participants.map((p) =>
+            p.id === peerId ? { ...p, online: true } : p
+          ),
+        }));
         voice.handlePeerJoined(peerId);
         void screen.handlePeerJoined(peerId);
       },
       onPeerLeft: (peerId) => {
+        setRoom((prev) => ({
+          ...prev,
+          participants: prev.participants.map((p) =>
+            p.id === peerId
+              ? {
+                  ...p,
+                  online: false,
+                  isMuted: true,
+                  isSpeaking: false,
+                  audioLevel: 0,
+                  handRaised: false,
+                  handRaisedAt: null,
+                }
+              : p
+          ),
+        }));
+        setPinnedUserId((prev) => (prev === peerId ? null : prev));
         voice.handlePeerLeft(peerId);
         screen.handlePeerLeft(peerId);
         setRemoteShareMeta((prev) => (prev?.userId === peerId ? null : prev));
@@ -439,7 +462,14 @@ export function MeetingRoom({
       }
     });
 
+    const handlePageHide = () => {
+      clientRef.current?.sendLeaveMeeting();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+
     return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      client.sendLeaveMeeting();
       screen.destroy();
       voice.destroy();
       client.destroy();
@@ -801,8 +831,18 @@ export function MeetingRoom({
     }
   };
 
+  const handleLeaveRoom = useCallback(() => {
+    clientRef.current?.sendLeaveMeeting();
+    onLeaveRoom();
+  }, [onLeaveRoom]);
+
+  const activeParticipants = useMemo(
+    () => room.participants.filter((p) => p.online || p.id === selfId),
+    [room.participants, selfId]
+  );
+
   const pendingCount =
-    room.waitingRoom.length + room.participants.filter((p) => p.handRaised).length;
+    room.waitingRoom.length + activeParticipants.filter((p) => p.handRaised).length;
   const client = clientRef.current;
   const speechSupported = Boolean(getSpeechRecognitionCtor());
   const screenPresenterName = localScreenStream
@@ -812,8 +852,8 @@ export function MeetingRoom({
       'Presenter';
 
   const pipFeaturedParticipant =
-    room.participants.find((p) => p.id === pinnedUserId) ||
-    room.participants.find((p) => p.isSpeaking && !p.isMuted && p.id !== selfId) ||
+    activeParticipants.find((p) => p.id === pinnedUserId) ||
+    activeParticipants.find((p) => p.isSpeaking && !p.isMuted && p.id !== selfId) ||
     self;
 
   return (
@@ -833,7 +873,7 @@ export function MeetingRoom({
         <section className="relative flex-1 flex flex-col min-w-0 min-h-0">
           {stageMode === 'users' && (
             <UsersStageGrid
-              participants={room.participants}
+              participants={activeParticipants}
               selfId={selfId}
               presenterId={room.presenter.presenterId}
               layout={viewLayout}
@@ -1105,7 +1145,7 @@ export function MeetingRoom({
                   }`}
                 >
                   <Users className="h-3.5 w-3.5" />
-                  People ({room.participants.length})
+                  People ({activeParticipants.length})
                 </button>
 
                 <button
@@ -1192,7 +1232,7 @@ export function MeetingRoom({
           isPipOpen={isPipOpen}
           rightTab={rightTab}
           drawerOpen={drawerOpen}
-          participantCount={room.participants.length}
+          participantCount={activeParticipants.length}
           chatCount={room.chat.length}
           pendingCount={pendingCount}
           isController={isController}
@@ -1212,7 +1252,7 @@ export function MeetingRoom({
           }}
           onMoreAction={(action) => void handleMoreAction(action)}
           onToggleDrawerTab={handleToggleDrawerTab}
-          onLeaveRoom={onLeaveRoom}
+          onLeaveRoom={handleLeaveRoom}
         />
       </div>
 
@@ -1230,7 +1270,7 @@ export function MeetingRoom({
           setBgEffect(effect);
           pushNotice('info', `Background updated.`);
         }}
-        participants={room.participants}
+        participants={activeParticipants}
         connStatus={connStatus}
         micMode={micMode}
         formattedTime={formattedTime}

@@ -1,5 +1,5 @@
 import type http from 'node:http';
-import { WebSocketServer } from 'ws';
+import { type WebSocket, WebSocketServer } from 'ws';
 import { env } from '../config/env.js';
 import { isOriginAllowed } from '../createApp.js';
 import { consumeDistributedRateLimit, extractClientIp } from '../middleware/rateLimit.js';
@@ -10,10 +10,38 @@ import {
 } from '../services/room.service.js';
 import { consumeWsTicket } from '../services/wsTicket.service.js';
 
+interface LivenessWebSocket extends WebSocket {
+  isAlive?: boolean;
+}
+
+const HEARTBEAT_INTERVAL_MS = 15_000;
+
 export function attachWebSocketServer(server: http.Server): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: env.MAX_WS_PAYLOAD_BYTES,
+  });
+
+  // Terminate dead connections (lost Wi-Fi / closed laptop) so departed users vanish in real time.
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      const ws = client as LivenessWebSocket;
+      if (ws.isAlive === false) {
+        ws.terminate();
+        continue;
+      }
+      ws.isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref?.();
+
+  wss.on('close', () => {
+    clearInterval(heartbeat);
   });
 
   server.on('upgrade', (req, socket, head) => {
@@ -65,6 +93,11 @@ export function attachWebSocketServer(server: http.Server): WebSocketServer {
       }
 
       wss.handleUpgrade(req, socket, head, (ws) => {
+        const livenessWs = ws as LivenessWebSocket;
+        livenessWs.isAlive = true;
+        livenessWs.on('pong', () => {
+          livenessWs.isAlive = true;
+        });
         if (payload.waiting) {
           void handleWaitingSocketConnection(ws, payload, record.authToken);
         } else {

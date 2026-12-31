@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   applyRemotePresenceEvent,
   isParticipantOnline,
+  markParticipantOffline,
   mergeRoomParticipantsFromDb,
   REMOTE_PRESENCE_TTL_MS,
 } from '../dist/services/room.service.js';
@@ -130,5 +131,40 @@ describe('Participant DB merge and cross-instance presence sync', () => {
 
     assert.equal(result.changed, false);
     assert.equal(room.participants.get('usr-host').online, true);
+  });
+
+  it('marks a departing participant offline immediately while allowing rejoin', () => {
+    const guest = makeParticipant({
+      id: 'usr-guest',
+      authUserId: 'auth-guest',
+      name: 'Itsharsh',
+      role: 'EDITOR',
+      online: true,
+      isMuted: false,
+      isSpeaking: true,
+      audioLevel: 48,
+      handRaised: true,
+      handRaisedAt: 5000,
+    });
+    const room = makeRoomState([guest], ['usr-guest']);
+    room.remoteOnline.set('usr-guest', 10_000);
+
+    const departed = markParticipantOffline(room, 'usr-guest', { clearRemote: true });
+    assert.ok(departed);
+    assert.equal(room.connections.has('usr-guest'), false);
+    assert.equal(room.remoteOnline.has('usr-guest'), false);
+    assert.equal(departed.online, false);
+    assert.equal(departed.isMuted, true);
+    assert.equal(departed.isSpeaking, false);
+    assert.equal(departed.handRaised, false);
+
+    // Rejoining flips them back to online cleanly
+    const rejoined = applyRemotePresenceEvent(
+      room,
+      { userId: 'usr-guest', online: true },
+      12_000
+    );
+    assert.equal(rejoined.changed, true);
+    assert.equal(room.participants.get('usr-guest').online, true);
   });
 });

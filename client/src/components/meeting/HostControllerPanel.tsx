@@ -51,11 +51,11 @@ export function HostControllerPanel({ client, room, self }: HostControllerPanelP
         ).padStart(2, '0')}:${String(remainingSec % 60).padStart(2, '0')}`
       : null;
 
-  const manageableMembers = room.participants.filter((p) => p.role !== 'HOST');
+  const manageableMembers = room.participants.filter((p) => p.online && p.role !== 'HOST');
   const myToolsAllowed = effectiveCanUseTools(room, self);
 
   const raisedHands = room.participants
-    .filter((p) => p.handRaised)
+    .filter((p) => p.online && p.handRaised)
     .sort((a, b) => (a.handRaisedAt ?? 0) - (b.handRaisedAt ?? 0));
 
   const PolicySwitch = ({

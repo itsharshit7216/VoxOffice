@@ -36,11 +36,11 @@ export function ParticipantsPanel({
   const isPrimaryHost = self.role === 'HOST';
 
   const filtered = room.participants
+    .filter((p) => p.online || p.id === self.id)
     .filter((p) =>
       `${p.name} ${p.email} ${p.role}`.toLowerCase().includes(query.trim().toLowerCase())
     )
     .sort((a, b) => {
-      if (a.online !== b.online) return a.online ? -1 : 1;
       if (a.role === 'HOST') return -1;
       if (b.role === 'HOST') return 1;
       return a.joinedAt - b.joinedAt;

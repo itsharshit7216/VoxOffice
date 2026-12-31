@@ -91,7 +91,7 @@ export function ShareFileButton({
     };
   }, [menuOpen, repositionMenu]);
 
-  const otherParticipants = participants.filter((p) => p.id !== selfId);
+  const otherParticipants = participants.filter((p) => p.id !== selfId && p.online);
   const autoApprovedIds = shareSettings.autoApprovedEditorIds ?? [];
 
   const toggleAllowedUser = (userId: string) => {

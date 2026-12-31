@@ -385,6 +385,10 @@ export class RoomRealtimeClient {
     this.sendJson({ type: 'SYNC_PARTICIPANTS' });
   }
 
+  public sendLeaveMeeting(): void {
+    this.sendJson({ type: 'LEAVE_MEETING' });
+  }
+
   public applyRemoteDocUpdate(updateBytes: Uint8Array): void {
     if (updateBytes.byteLength === 0) return;
     Y.applyUpdate(this.docYdoc, updateBytes, 'remote');
