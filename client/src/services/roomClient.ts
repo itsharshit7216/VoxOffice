@@ -412,12 +412,23 @@ export class RoomRealtimeClient {
     });
   }
 
-  public sendStopFileView(): void {
-    this.sendJson({ type: 'SHARE_FILE_VIEW', active: false });
+  public sendStopFileView(activeWorkspace?: WorkspaceTab): void {
+    this.sendJson({
+      type: 'SHARE_FILE_VIEW',
+      active: false,
+      ...(activeWorkspace ? { activeWorkspace } : {}),
+    });
   }
 
-  public sendUpdateShareSettings(shareSettings: SharedFileEditSettings): void {
-    this.sendJson({ type: 'UPDATE_SHARE_SETTINGS', shareSettings });
+  public sendUpdateShareSettings(
+    shareSettings: SharedFileEditSettings,
+    workspace?: WorkspaceTab
+  ): void {
+    this.sendJson({
+      type: 'UPDATE_SHARE_SETTINGS',
+      shareSettings,
+      ...(workspace ? { workspace } : {}),
+    });
   }
 
   public sendProposeFileChange(

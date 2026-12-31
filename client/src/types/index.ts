@@ -52,6 +52,12 @@ export interface CommitHistoryMeta {
   createdAt: number;
 }
 
+export interface FileControllerInfo {
+  controllerId: string;
+  controllerAuthUserId: string;
+  controllerName: string;
+}
+
 export interface PresenterState {
   presenterId: string;
   activeWorkspace: WorkspaceTab;
@@ -61,6 +67,8 @@ export interface PresenterState {
   controllerId?: string;
   controllerAuthUserId?: string;
   controllerName?: string;
+  fileControllers?: Partial<Record<WorkspaceTab, FileControllerInfo>>;
+  fileShareSettings?: Partial<Record<WorkspaceTab, SharedFileEditSettings>>;
   docCommitVersion?: number;
   slidesCommitVersion?: number;
   shareSettings?: SharedFileEditSettings;

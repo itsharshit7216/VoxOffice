@@ -117,6 +117,7 @@ export function WordWorkspace({
   const [hasRemoteUpdates, setHasRemoteUpdates] = useState(false);
   const hasLocalChangesRef = useRef(false);
   hasLocalChangesRef.current = hasLocalChanges;
+  const pendingDestroyTimersRef = useRef<Map<Y.Doc, number>>(new Map());
 
   const createFreshLocalDraft = useCallback(() => {
     const ydoc = new Y.Doc();
@@ -143,6 +144,12 @@ export function WordWorkspace({
   useEffect(() => {
     if (!draftState) return;
     const localDoc = draftState.ydoc;
+    // Cancel scheduled destroy on React StrictMode double-mount so local edits stay alive.
+    const existingTimer = pendingDestroyTimersRef.current.get(localDoc);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      pendingDestroyTimersRef.current.delete(localDoc);
+    }
     const onLocalUpdate = (_u: Uint8Array, origin: unknown) => {
       if (origin === 'seed' || origin === 'remote-sync') return;
       const diff = Y.encodeStateAsUpdate(localDoc, draftState.baseVector);
@@ -162,7 +169,11 @@ export function WordWorkspace({
     return () => {
       localDoc.off('update', onLocalUpdate);
       client.docYdoc.off('update', onLiveUpdate);
-      window.setTimeout(() => localDoc.destroy(), 0);
+      const timer = window.setTimeout(() => {
+        pendingDestroyTimersRef.current.delete(localDoc);
+        localDoc.destroy();
+      }, 0);
+      pendingDestroyTimersRef.current.set(localDoc, timer);
     };
   }, [draftState, client.docYdoc]);
 

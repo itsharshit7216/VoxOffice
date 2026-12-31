@@ -44,7 +44,7 @@ export function PendingChangesBanner({
 }: PendingChangesBannerProps) {
   const myPendingCount = pendingChanges.filter((c) => c.authorId === selfId).length;
 
-  if (isLocalDraft && canPropose) {
+  if (canPropose) {
     return (
       <div className="no-print border-b border-violet-400/45 bg-violet-500/12 backdrop-blur-md px-4 py-2 flex flex-wrap items-center gap-2 text-xs text-slate-900">
         <span className="inline-flex items-center gap-1.5 font-semibold text-violet-900 shrink-0">
@@ -81,8 +81,13 @@ export function PendingChangesBanner({
 
         <button
           type="button"
-          disabled={!hasLocalChanges}
+          disabled={!isLocalDraft || !hasLocalChanges}
           onClick={onRequestPermission}
+          title={
+            hasLocalChanges
+              ? 'Send your local changes to the Controller for approval'
+              : 'Make a local change in the file first, then request permission'
+          }
           className="px-3 py-1 rounded-md glass-btn-primary disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1.5 shrink-0 transition"
         >
           <Send className="h-3 w-3" />

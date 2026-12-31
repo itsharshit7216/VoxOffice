@@ -135,6 +135,7 @@ export function SlideWorkspace({
   const [hasRemoteUpdates, setHasRemoteUpdates] = useState(false);
   const hasLocalChangesRef = useRef(false);
   hasLocalChangesRef.current = hasLocalChanges;
+  const pendingDestroyTimersRef = useRef<Map<Y.Doc, number>>(new Map());
   const isLocalDraft = Boolean(canPropose && draftState);
   const activeYdoc = draftState?.ydoc ?? client.slidesYdoc;
   const effectiveCanEdit = canEdit || isLocalDraft;
@@ -180,6 +181,12 @@ export function SlideWorkspace({
   useEffect(() => {
     if (!draftState) return;
     const localDoc = draftState.ydoc;
+    // Cancel scheduled destroy on React StrictMode double-mount so local edits stay alive.
+    const existingTimer = pendingDestroyTimersRef.current.get(localDoc);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      pendingDestroyTimersRef.current.delete(localDoc);
+    }
     const onLocalUpdate = (_u: Uint8Array, origin: unknown) => {
       if (origin === 'seed' || origin === 'remote-sync') return;
       const diff = Y.encodeStateAsUpdate(localDoc, draftState.baseVector);
@@ -198,7 +205,11 @@ export function SlideWorkspace({
     return () => {
       localDoc.off('update', onLocalUpdate);
       client.slidesYdoc.off('update', onLiveUpdate);
-      window.setTimeout(() => localDoc.destroy(), 0);
+      const timer = window.setTimeout(() => {
+        pendingDestroyTimersRef.current.delete(localDoc);
+        localDoc.destroy();
+      }, 0);
+      pendingDestroyTimersRef.current.set(localDoc, timer);
     };
   }, [draftState, client.slidesYdoc]);
 

@@ -29,12 +29,13 @@ import type {
   ToastNotice,
 } from '@/types';
 import {
-  DEFAULT_SHARE_SETTINGS,
   canProposeFileChange,
   effectiveCanEditDoc,
   effectiveCanEditSlides,
   effectiveCanSpeak,
   effectiveCanUseTools,
+  getFileController,
+  getFileShareSettings,
   isFileController,
 } from '@/lib/permissions';
 import { LoadingCard, LoadingSpinner } from '@/components/ui/empty-state';
@@ -572,16 +573,18 @@ export function MeetingRoom({
 
   const isController = self.role === 'HOST' || self.role === 'CO_HOST';
   const isPresenterOrHost = isController || self.id === room.presenter.presenterId;
-  const isMeetingFileController = isFileController(room, self);
-  const hasAssignedFileController = Boolean(
-    room.presenter.controllerId || room.presenter.controllerAuthUserId
-  );
-  const otherControllerName =
-    hasAssignedFileController && !isMeetingFileController
-      ? room.presenter.controllerName || 'Controller'
+  const docController = getFileController(room.presenter, 'doc');
+  const slidesController = getFileController(room.presenter, 'slides');
+  const isDocController = isFileController(room, self, 'doc');
+  const isSlidesController = isFileController(room, self, 'slides');
+  const docOtherControllerName =
+    docController && !isDocController ? docController.controllerName || 'Controller' : undefined;
+  const slidesOtherControllerName =
+    slidesController && !isSlidesController
+      ? slidesController.controllerName || 'Controller'
       : undefined;
-  const isFileSharer = Boolean(room.presenter.isSharing) && isMeetingFileController;
-  const shareSettings = room.presenter.shareSettings ?? DEFAULT_SHARE_SETTINGS;
+  const docShareSettings = getFileShareSettings(room.presenter, 'doc');
+  const slidesShareSettings = getFileShareSettings(room.presenter, 'slides');
   const canUseTools = effectiveCanUseTools(room, self);
   const canEditDoc = effectiveCanEditDoc(room, self);
   const canEditSlides = effectiveCanEditSlides(room, self);
@@ -591,29 +594,38 @@ export function MeetingRoom({
   const allPendingChanges = room.pendingFileChanges ?? [];
   const docPendingChanges = allPendingChanges.filter((c) => c.workspace === 'doc');
   const slidesPendingChanges = allPendingChanges.filter((c) => c.workspace === 'slides');
+  const controllerPendingChanges = allPendingChanges.filter((c) =>
+    c.workspace === 'doc' ? isDocController : isSlidesController
+  );
   const docUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'doc').length;
   const slidesUndoCount = (room.commitHistory ?? []).filter((c) => c.workspace === 'slides').length;
 
-  const handleSetAlwaysAskForAuthor = (authorId: string) => {
+  const handleSetAlwaysAskForAuthor = (authorId: string, workspace: 'doc' | 'slides') => {
+    const wsSettings = workspace === 'doc' ? docShareSettings : slidesShareSettings;
     const author = room.participants.find((p) => p.id === authorId);
-    const currentAuto = shareSettings.autoApprovedEditorIds ?? [];
-    clientRef.current?.sendUpdateShareSettings({
-      ...shareSettings,
-      requireApproval: true,
-      autoApprovedEditorIds: currentAuto.filter(
-        (id) => id !== authorId && (!author?.authUserId || id !== author.authUserId)
-      ),
-    });
+    const currentAuto = wsSettings.autoApprovedEditorIds ?? [];
+    clientRef.current?.sendUpdateShareSettings(
+      {
+        ...wsSettings,
+        requireApproval: true,
+        autoApprovedEditorIds: currentAuto.filter(
+          (id) => id !== authorId && (!author?.authUserId || id !== author.authUserId)
+        ),
+      },
+      workspace
+    );
   };
 
   const getRestrictedReason = (workspace: 'doc' | 'slides'): string | undefined => {
+    const wsSettings = workspace === 'doc' ? docShareSettings : slidesShareSettings;
+    const isWsController = workspace === 'doc' ? isDocController : isSlidesController;
     if (
       room.presenter.isSharing &&
       room.presenter.activeWorkspace === workspace &&
-      room.presenter.presenterId !== selfId &&
-      shareSettings.editMode === 'selected' &&
-      !shareSettings.allowedEditorIds.includes(selfId) &&
-      (!self.authUserId || !shareSettings.allowedEditorIds.includes(self.authUserId))
+      !isWsController &&
+      wsSettings.editMode === 'selected' &&
+      !wsSettings.allowedEditorIds.includes(selfId) &&
+      (!self.authUserId || !wsSettings.allowedEditorIds.includes(self.authUserId))
     ) {
       return 'Only selected users can edit this shared file.';
     }
@@ -735,11 +747,21 @@ export function MeetingRoom({
     clientRef.current.sendShareFileView(workspace, slideIndex);
   };
 
-  const handleStopShareCurrentFile = () => {
-    clientRef.current?.sendStopFileView();
+  const handleStopShareCurrentFile = (workspace: 'doc' | 'slides') => {
+    clientRef.current?.sendStopFileView(workspace);
   };
 
+  useEffect(() => {
+    if (!isController) {
+      setAddOthersOpen(false);
+      if (rightTab === 'host') {
+        setRightTab('participants');
+      }
+    }
+  }, [isController, rightTab]);
+
   const handleToggleDrawerTab = (tab: 'host' | 'participants' | 'chat') => {
+    if (tab === 'host' && !isController) return;
     if (drawerOpen && rightTab === tab) {
       setDrawerOpen(false);
     } else {
@@ -880,20 +902,26 @@ export function MeetingRoom({
               followPresenter={followPresenter}
               lockFreeRoam={room.policies.lockFreeRoam}
               onToggleFollow={setFollowPresenter}
-              isSharingFile={isFileSharer && room.presenter.activeWorkspace === 'slides'}
-              isController={isMeetingFileController}
-              controllerName={otherControllerName || room.presenter.controllerName}
+              isSharingFile={Boolean(
+                room.presenter.isSharing &&
+                  room.presenter.activeWorkspace === 'slides' &&
+                  isSlidesController
+              )}
+              isController={isSlidesController}
+              controllerName={slidesOtherControllerName || slidesController?.controllerName}
               commitVersion={room.presenter.slidesCommitVersion ?? 0}
               resolvedSignal={slidesResolvedSignal}
               undoCount={slidesUndoCount}
               canPropose={canProposeSlides}
               restrictedReason={getRestrictedReason('slides')}
-              shareSettings={shareSettings}
+              shareSettings={slidesShareSettings}
               participants={room.participants}
               pendingChanges={slidesPendingChanges}
               onShareWindow={(slideIndex) => handleShareCurrentFile('slides', slideIndex)}
-              onStopShareWindow={handleStopShareCurrentFile}
-              onUpdateShareSettings={(next) => clientRef.current?.sendUpdateShareSettings(next)}
+              onStopShareWindow={() => handleStopShareCurrentFile('slides')}
+              onUpdateShareSettings={(next) =>
+                clientRef.current?.sendUpdateShareSettings(next, 'slides')
+              }
               onReviewChange={(changeId, decision, options) =>
                 clientRef.current?.sendReviewFileChange(changeId, decision, options)
               }
@@ -917,20 +945,26 @@ export function MeetingRoom({
               selfColor={self.color}
               canEdit={canEditDoc}
               canPropose={canProposeDoc}
-              isController={isMeetingFileController}
-              controllerName={otherControllerName || room.presenter.controllerName}
+              isController={isDocController}
+              controllerName={docOtherControllerName || docController?.controllerName}
               commitVersion={room.presenter.docCommitVersion ?? 0}
               resolvedSignal={docResolvedSignal}
               undoCount={docUndoCount}
               isDocLocked={room.policies.docLocked}
               restrictedReason={getRestrictedReason('doc')}
-              isSharingFile={isFileSharer && room.presenter.activeWorkspace === 'doc'}
-              shareSettings={shareSettings}
+              isSharingFile={Boolean(
+                room.presenter.isSharing &&
+                  room.presenter.activeWorkspace === 'doc' &&
+                  isDocController
+              )}
+              shareSettings={docShareSettings}
               participants={room.participants}
               pendingChanges={docPendingChanges}
               onShareWindow={() => handleShareCurrentFile('doc')}
-              onStopShareWindow={handleStopShareCurrentFile}
-              onUpdateShareSettings={(next) => clientRef.current?.sendUpdateShareSettings(next)}
+              onStopShareWindow={() => handleStopShareCurrentFile('doc')}
+              onUpdateShareSettings={(next) =>
+                clientRef.current?.sendUpdateShareSettings(next, 'doc')
+              }
               onReviewChange={(changeId, decision, options) =>
                 clientRef.current?.sendReviewFileChange(changeId, decision, options)
               }
@@ -1060,7 +1094,7 @@ export function MeetingRoom({
         {drawerOpen && (
           <aside className="no-print w-80 border-l glass-bar flex flex-col min-h-0 shrink-0">
             <div className="flex items-center border-b border-white/30">
-              <div className="grid grid-cols-3 flex-1">
+              <div className={`grid flex-1 ${isController ? 'grid-cols-3' : 'grid-cols-2'}`}>
                 <button
                   type="button"
                   onClick={() => setRightTab('participants')}
@@ -1087,23 +1121,25 @@ export function MeetingRoom({
                   Chat ({room.chat.length})
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setRightTab('host')}
-                  className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
-                    rightTab === 'host'
-                      ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
-                      : 'border-transparent text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Shield className="h-3.5 w-3.5" />
-                  Host
-                  {isController && pendingCount > 0 && (
-                    <span className="px-1.5 rounded-full text-[10px] glass-btn-primary text-white font-semibold">
-                      {pendingCount}
-                    </span>
-                  )}
-                </button>
+                {isController && (
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('host')}
+                    className={`py-2.5 text-xs font-medium flex items-center justify-center gap-1 border-b-2 transition ${
+                      rightTab === 'host'
+                        ? 'border-[#7c5dfa] text-slate-950 bg-white/20'
+                        : 'border-transparent text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    Host
+                    {pendingCount > 0 && (
+                      <span className="px-1.5 rounded-full text-[10px] glass-btn-primary text-white font-semibold">
+                        {pendingCount}
+                      </span>
+                    )}
+                  </button>
+                )}
               </div>
               <button
                 type="button"
@@ -1121,13 +1157,13 @@ export function MeetingRoom({
                   client={client}
                   room={room}
                   self={self}
-                  onAddPeople={() => setAddOthersOpen(true)}
+                  onAddPeople={isController ? () => setAddOthersOpen(true) : undefined}
                 />
               )}
               {client && rightTab === 'chat' && (
                 <ChatPanel client={client} messages={room.chat} self={self} />
               )}
-              {client && rightTab === 'host' && (
+              {client && isController && rightTab === 'host' && (
                 <HostControllerPanel client={client} room={room} self={self} />
               )}
             </div>
@@ -1286,10 +1322,12 @@ export function MeetingRoom({
       )}
 
       {/* Controller Permission Requests Popup */}
-      {isMeetingFileController && allPendingChanges.length > 0 && (
+      {(isDocController || isSlidesController) && controllerPendingChanges.length > 0 && (
         <ControllerPermissionPopup
-          pendingChanges={allPendingChanges}
-          shareSettings={shareSettings}
+          pendingChanges={controllerPendingChanges}
+          getShareSettingsForWorkspace={(ws) =>
+            ws === 'doc' ? docShareSettings : slidesShareSettings
+          }
           open={permissionPopupOpen}
           onToggleOpen={setPermissionPopupOpen}
           onReviewChange={(changeId, decision, options) =>
@@ -1299,18 +1337,20 @@ export function MeetingRoom({
         />
       )}
 
-      <AddPeopleDialog
-        open={addOthersOpen}
-        onOpenChange={setAddOthersOpen}
-        roomCode={room.code}
-        meetingTitle={room.title}
-        meetingUrl={`${window.location.origin}/room/${encodeURIComponent(room.code)}`}
-        hostEmail={
-          self.email ||
-          room.participants.find((p) => p.role === 'HOST')?.email ||
-          ''
-        }
-      />
+      {isController && (
+        <AddPeopleDialog
+          open={addOthersOpen}
+          onOpenChange={setAddOthersOpen}
+          roomCode={room.code}
+          meetingTitle={room.title}
+          meetingUrl={`${window.location.origin}/room/${encodeURIComponent(room.code)}`}
+          hostEmail={
+            self.email ||
+            room.participants.find((p) => p.role === 'HOST')?.email ||
+            ''
+          }
+        />
+      )}
     </div>
   );
 }

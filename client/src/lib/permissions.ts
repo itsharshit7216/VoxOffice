@@ -1,4 +1,11 @@
-import type { Participant, RoomSnapshot, SharedFileEditSettings, WorkspaceTab } from '@/types';
+import type {
+  FileControllerInfo,
+  Participant,
+  PresenterState,
+  RoomSnapshot,
+  SharedFileEditSettings,
+  WorkspaceTab,
+} from '@/types';
 
 export const DEFAULT_SHARE_SETTINGS: SharedFileEditSettings = {
   editMode: 'all',
@@ -7,18 +14,70 @@ export const DEFAULT_SHARE_SETTINGS: SharedFileEditSettings = {
   autoApprovedEditorIds: [],
 };
 
+export function getFileController(
+  presenter: PresenterState,
+  workspace: WorkspaceTab
+): FileControllerInfo | null {
+  const mapped = presenter.fileControllers?.[workspace];
+  if (mapped && (mapped.controllerId || mapped.controllerAuthUserId)) {
+    return mapped;
+  }
+  // Legacy fallback for rooms saved before per-file controllers existed
+  if (
+    !presenter.fileControllers &&
+    (presenter.controllerId || presenter.controllerAuthUserId) &&
+    presenter.activeWorkspace === workspace
+  ) {
+    return {
+      controllerId: presenter.controllerId || '',
+      controllerAuthUserId: presenter.controllerAuthUserId || '',
+      controllerName: presenter.controllerName || 'Controller',
+    };
+  }
+  return null;
+}
+
+export function getFileShareSettings(
+  presenter: PresenterState,
+  workspace: WorkspaceTab
+): SharedFileEditSettings {
+  const mapped = presenter.fileShareSettings?.[workspace];
+  if (mapped) return mapped;
+  if (presenter.activeWorkspace === workspace && presenter.shareSettings) {
+    return presenter.shareSettings;
+  }
+  return DEFAULT_SHARE_SETTINGS;
+}
+
 export function isFileController(
   room: Pick<RoomSnapshot, 'presenter'>,
-  p: Pick<Participant, 'id' | 'authUserId'>
+  p: Pick<Participant, 'id' | 'authUserId'>,
+  workspace?: WorkspaceTab
 ): boolean {
-  const { controllerId, controllerAuthUserId, isSharing, presenterId } = room.presenter;
-  if (controllerId || controllerAuthUserId) {
+  if (!workspace) {
     return (
-      (Boolean(controllerId) && p.id === controllerId) ||
-      (Boolean(controllerAuthUserId) && Boolean(p.authUserId) && p.authUserId === controllerAuthUserId)
+      isFileController(room, p, 'doc') || isFileController(room, p, 'slides')
     );
   }
-  return Boolean(isSharing) && p.id === presenterId;
+  const assigned = getFileController(room.presenter, workspace);
+  if (assigned) {
+    return (
+      (Boolean(assigned.controllerId) && p.id === assigned.controllerId) ||
+      (Boolean(assigned.controllerAuthUserId) &&
+        Boolean(p.authUserId) &&
+        p.authUserId === assigned.controllerAuthUserId)
+    );
+  }
+  if (
+    !room.presenter.fileControllers &&
+    !room.presenter.controllerId &&
+    !room.presenter.controllerAuthUserId &&
+    room.presenter.isSharing &&
+    room.presenter.activeWorkspace === workspace
+  ) {
+    return p.id === room.presenter.presenterId;
+  }
+  return false;
 }
 
 function isAutoApprovedEditor(
@@ -56,10 +115,13 @@ function getActiveShareSettings(
   room: Pick<RoomSnapshot, 'presenter'>,
   workspace: WorkspaceTab
 ): SharedFileEditSettings | null {
-  if (!room.presenter.isSharing || room.presenter.activeWorkspace !== workspace) {
+  const isActivelyShared =
+    Boolean(room.presenter.isSharing) && room.presenter.activeWorkspace === workspace;
+  const hasController = getFileController(room.presenter, workspace) !== null;
+  if (!isActivelyShared && !hasController) {
     return null;
   }
-  return room.presenter.shareSettings ?? DEFAULT_SHARE_SETTINGS;
+  return getFileShareSettings(room.presenter, workspace);
 }
 
 export function isAllowedSharedFileEditor(
@@ -68,7 +130,7 @@ export function isAllowedSharedFileEditor(
   workspace: WorkspaceTab
 ): boolean {
   if (room.status === 'ENDED') return false;
-  if (isFileController(room, p)) return true;
+  if (isFileController(room, p, workspace)) return true;
   if (!effectiveCanUseTools(room, p)) return false;
   if (workspace === 'doc' && room.policies.docLocked && !isHostOrCoHost(p.role)) return false;
   if (workspace === 'slides' && room.policies.slidesLocked && !isHostOrCoHost(p.role) && p.role !== 'PRESENTER') {
@@ -90,14 +152,14 @@ export function canProposeFileChange(
 ): boolean {
   const settings = getActiveShareSettings(room, workspace);
   if (!settings || !settings.requireApproval) return false;
-  if (isFileController(room, p)) return false;
+  if (isFileController(room, p, workspace)) return false;
   if (isAutoApprovedEditor(settings, p)) return false;
   return isAllowedSharedFileEditor(room, p, workspace);
 }
 
 export function effectiveCanEditDoc(room: RoomSnapshot, p: Participant): boolean {
   if (room.status === 'ENDED') return false;
-  if (isFileController(room, p)) return true;
+  if (isFileController(room, p, 'doc')) return true;
   const settings = getActiveShareSettings(room, 'doc');
   if (settings) {
     if (!isAllowedSharedFileEditor(room, p, 'doc')) return false;
@@ -111,7 +173,7 @@ export function effectiveCanEditDoc(room: RoomSnapshot, p: Participant): boolean
 
 export function effectiveCanEditSlides(room: RoomSnapshot, p: Participant): boolean {
   if (room.status === 'ENDED') return false;
-  if (isFileController(room, p)) return true;
+  if (isFileController(room, p, 'slides')) return true;
   const settings = getActiveShareSettings(room, 'slides');
   if (settings) {
     if (!isAllowedSharedFileEditor(room, p, 'slides')) return false;

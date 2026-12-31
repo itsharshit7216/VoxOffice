@@ -172,12 +172,41 @@ describe('Controller-based collaboration and CRDT Undo', () => {
       },
     };
 
-    assert.equal(isFileController(room, controller), true);
-    assert.equal(isFileController(room, { ...controller, id: 'p-ctrl-reconnected' }), true);
-    assert.equal(isFileController(room, otherEditor), false);
-    // Controller keeps live edit rights even when docLocked/slidesLocked
+    assert.equal(isFileController(room, controller, 'doc'), true);
+    assert.equal(isFileController(room, { ...controller, id: 'p-ctrl-reconnected' }, 'doc'), true);
+    assert.equal(isFileController(room, controller, 'slides'), false);
+    assert.equal(isFileController(room, otherEditor, 'doc'), false);
+    // Word Controller keeps live edit rights only on Word — NOT on locked Slides.
     assert.equal(effectiveCanEditDoc(room, controller), true);
-    assert.equal(effectiveCanEditSlides(room, controller), true);
+    assert.equal(effectiveCanEditSlides(room, controller), false);
     assert.equal(effectiveCanEditDoc(room, otherEditor), false);
+
+    // Separate Controllers per file: otherEditor controls Slides while controller controls Word.
+    const dualRoom = {
+      ...room,
+      presenter: {
+        ...room.presenter,
+        fileControllers: {
+          doc: {
+            controllerId: controller.id,
+            controllerAuthUserId: controller.authUserId,
+            controllerName: controller.name,
+          },
+          slides: {
+            controllerId: otherEditor.id,
+            controllerAuthUserId: otherEditor.authUserId,
+            controllerName: otherEditor.name,
+          },
+        },
+      },
+    };
+    assert.equal(isFileController(dualRoom, controller, 'doc'), true);
+    assert.equal(isFileController(dualRoom, controller, 'slides'), false);
+    assert.equal(isFileController(dualRoom, otherEditor, 'slides'), true);
+    assert.equal(isFileController(dualRoom, otherEditor, 'doc'), false);
+    assert.equal(effectiveCanEditDoc(dualRoom, controller), true);
+    assert.equal(effectiveCanEditSlides(dualRoom, controller), false);
+    assert.equal(effectiveCanEditSlides(dualRoom, otherEditor), true);
+    assert.equal(effectiveCanEditDoc(dualRoom, otherEditor), false);
   });
 });

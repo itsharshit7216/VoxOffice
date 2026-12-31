@@ -678,46 +678,50 @@ export function PreJoinPage({
                 </div>
               )}
 
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setAddOthersOpen(true)}
-                  className="inline-flex items-center gap-2 rounded-full glass-btn-primary text-white px-4 py-2 text-xs font-medium transition"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  <span>Add others</span>
-                </button>
-              </div>
+              {isHost && (
+                <>
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setAddOthersOpen(true)}
+                      className="inline-flex items-center gap-2 rounded-full glass-btn-primary text-white px-4 py-2 text-xs font-medium transition"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      <span>Add others</span>
+                    </button>
+                  </div>
 
-              <p className="text-xs leading-relaxed text-slate-600">
-                Or share this meeting link with others you want in the meeting
-              </p>
+                  <p className="text-xs leading-relaxed text-slate-600">
+                    Or share this meeting link with others you want in the meeting
+                  </p>
 
-              <div className="flex items-center justify-between gap-2 rounded-lg glass-input px-3 py-2.5">
-                <span className="text-xs font-mono text-slate-900 truncate">{meetingUrl}</span>
-                <button
-                  type="button"
-                  onClick={handleCopyLink}
-                  aria-label="Copy meeting link"
-                  title="Copy meeting link"
-                  className="shrink-0 p-1 rounded-md text-slate-600 hover:text-slate-950 hover:bg-white/30 transition"
-                >
-                  {copiedLink ? (
-                    <Check className="h-4 w-4 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
+                  <div className="flex items-center justify-between gap-2 rounded-lg glass-input px-3 py-2.5">
+                    <span className="text-xs font-mono text-slate-900 truncate">{meetingUrl}</span>
+                    <button
+                      type="button"
+                      onClick={handleCopyLink}
+                      aria-label="Copy meeting link"
+                      title="Copy meeting link"
+                      className="shrink-0 p-1 rounded-md text-slate-600 hover:text-slate-950 hover:bg-white/30 transition"
+                    >
+                      {copiedLink ? (
+                        <Check className="h-4 w-4 text-emerald-600" />
+                      ) : (
+                        <Copy className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
 
-              <div className="flex items-start gap-2.5 pt-1">
-                <div className="h-6 w-6 rounded-full glass-subpanel flex items-center justify-center shrink-0 mt-0.5">
-                  <Shield className="h-3.5 w-3.5 text-slate-800" />
-                </div>
-                <p className="text-xs leading-relaxed text-slate-600">
-                  People who use this meeting link must get your permission before they can join.
-                </p>
-              </div>
+                  <div className="flex items-start gap-2.5 pt-1">
+                    <div className="h-6 w-6 rounded-full glass-subpanel flex items-center justify-center shrink-0 mt-0.5">
+                      <Shield className="h-3.5 w-3.5 text-slate-800" />
+                    </div>
+                    <p className="text-xs leading-relaxed text-slate-600">
+                      People who use this meeting link must get your permission before they can join.
+                    </p>
+                  </div>
+                </>
+              )}
 
               <div className="rounded-xl glass-subpanel p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -824,14 +828,16 @@ export function PreJoinPage({
         </div>
       </div>
 
-      <AddPeopleDialog
-        open={addOthersOpen}
-        onOpenChange={setAddOthersOpen}
-        roomCode={room.code}
-        meetingTitle={meetingTitle.trim() || room.title}
-        meetingUrl={meetingUrl}
-        hostEmail={userEmail}
-      />
+      {isHost && (
+        <AddPeopleDialog
+          open={addOthersOpen}
+          onOpenChange={setAddOthersOpen}
+          roomCode={room.code}
+          meetingTitle={meetingTitle.trim() || room.title}
+          meetingUrl={meetingUrl}
+          hostEmail={userEmail}
+        />
+      )}
     </div>
   );
 }

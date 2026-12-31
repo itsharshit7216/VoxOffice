@@ -175,9 +175,57 @@ describe('client permission helpers', () => {
         shareSettings: { editMode: 'all', allowedEditorIds: [], requireApproval: true, autoApprovedEditorIds: [] },
       },
     };
-    assert.equal(perms.isFileController(persistentCtrlRoom, sharer), true);
-    assert.equal(perms.isFileController(persistentCtrlRoom, { ...sharer, id: 'reconnected-id' }), true);
-    assert.equal(perms.isFileController(persistentCtrlRoom, editor), false);
+    assert.equal(perms.isFileController(persistentCtrlRoom, sharer, 'doc'), true);
+    assert.equal(perms.isFileController(persistentCtrlRoom, { ...sharer, id: 'reconnected-id' }, 'doc'), true);
+    assert.equal(perms.isFileController(persistentCtrlRoom, sharer, 'slides'), false);
+    assert.equal(perms.isFileController(persistentCtrlRoom, editor, 'doc'), false);
+
+    // Distinct single Controller per file (Word vs Slides)
+    const perFileRoom = {
+      ...baseRoom,
+      presenter: {
+        presenterId: sharer.id,
+        activeWorkspace: 'doc',
+        activeSlideIndex: 0,
+        syncVersion: 5,
+        isSharing: true,
+        fileControllers: {
+          doc: {
+            controllerId: sharer.id,
+            controllerAuthUserId: sharer.authUserId,
+            controllerName: sharer.name,
+          },
+          slides: {
+            controllerId: editor.id,
+            controllerAuthUserId: editor.authUserId,
+            controllerName: editor.name,
+          },
+        },
+        fileShareSettings: {
+          doc: { editMode: 'all', allowedEditorIds: [], requireApproval: true, autoApprovedEditorIds: [] },
+          slides: { editMode: 'selected', allowedEditorIds: [], requireApproval: true, autoApprovedEditorIds: [] },
+        },
+      },
+    };
+    assert.equal(perms.isFileController(perFileRoom, sharer, 'doc'), true);
+    assert.equal(perms.isFileController(perFileRoom, sharer, 'slides'), false);
+    assert.equal(perms.isFileController(perFileRoom, editor, 'slides'), true);
+    assert.equal(perms.isFileController(perFileRoom, editor, 'doc'), false);
+    assert.equal(perms.effectiveCanEditDoc(perFileRoom, sharer), true);
+    assert.equal(perms.effectiveCanEditDoc(perFileRoom, editor), false);
+    assert.equal(perms.canProposeFileChange(perFileRoom, editor, 'doc'), true);
+
+    // Even after Stop showing (isSharing: false), controlled file stays in approval mode with Request Permission
+    const stoppedShareRoom = {
+      ...perFileRoom,
+      presenter: {
+        ...perFileRoom.presenter,
+        isSharing: false,
+      },
+    };
+    assert.equal(perms.effectiveCanEditDoc(stoppedShareRoom, sharer), true);
+    assert.equal(perms.effectiveCanEditDoc(stoppedShareRoom, editor), false);
+    assert.equal(perms.canProposeFileChange(stoppedShareRoom, editor, 'doc'), true);
     assert.equal(perms.effectiveCanEditDoc(persistentCtrlRoom, sharer), true);
     assert.equal(perms.effectiveCanEditDoc(persistentCtrlRoom, editor), false);
     assert.equal(perms.canProposeFileChange(persistentCtrlRoom, editor, 'doc'), true);

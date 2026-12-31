@@ -10,11 +10,11 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { PendingFileChangeMeta, SharedFileEditSettings } from '@/types';
+import type { PendingFileChangeMeta, SharedFileEditSettings, WorkspaceTab } from '@/types';
 
 interface ControllerPermissionPopupProps {
   pendingChanges: PendingFileChangeMeta[];
-  shareSettings: SharedFileEditSettings;
+  getShareSettingsForWorkspace: (workspace: WorkspaceTab) => SharedFileEditSettings;
   open: boolean;
   onToggleOpen: (open: boolean) => void;
   onReviewChange: (
@@ -22,12 +22,12 @@ interface ControllerPermissionPopupProps {
     decision: 'approve' | 'reject',
     options?: { alwaysAllow?: boolean; alwaysAsk?: boolean }
   ) => void;
-  onSetAlwaysAskForAuthor: (authorId: string) => void;
+  onSetAlwaysAskForAuthor: (authorId: string, workspace: WorkspaceTab) => void;
 }
 
 export function ControllerPermissionPopup({
   pendingChanges,
-  shareSettings,
+  getShareSettingsForWorkspace,
   open,
   onToggleOpen,
   onReviewChange,
@@ -36,8 +36,6 @@ export function ControllerPermissionPopup({
   const [askEveryTimeIds, setAskEveryTimeIds] = useState<Record<string, boolean>>({});
 
   if (pendingChanges.length === 0) return null;
-
-  const autoApprovedIds = shareSettings.autoApprovedEditorIds ?? [];
 
   if (!open) {
     return createPortal(
@@ -89,8 +87,10 @@ export function ControllerPermissionPopup({
 
       <div className="overflow-y-auto p-3 space-y-2.5">
         {pendingChanges.map((chg) => {
+          const wsAutoApproved =
+            getShareSettingsForWorkspace(chg.workspace).autoApprovedEditorIds ?? [];
           const alwaysAskActive =
-            askEveryTimeIds[chg.id] ?? !autoApprovedIds.includes(chg.authorId);
+            askEveryTimeIds[chg.id] ?? !wsAutoApproved.includes(chg.authorId);
 
           return (
             <div
@@ -153,7 +153,7 @@ export function ControllerPermissionPopup({
                 onClick={() => {
                   const nextVal = !alwaysAskActive;
                   setAskEveryTimeIds((prev) => ({ ...prev, [chg.id]: nextVal }));
-                  if (nextVal) onSetAlwaysAskForAuthor(chg.authorId);
+                  if (nextVal) onSetAlwaysAskForAuthor(chg.authorId, chg.workspace);
                 }}
                 className={`w-full py-1.5 px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition ${
                   alwaysAskActive

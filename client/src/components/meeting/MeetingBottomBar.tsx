@@ -735,25 +735,27 @@ export function MeetingBottomBar({
             <span>{chatCount}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => onToggleDrawerTab('host')}
-            title="Host controls"
-            aria-label="Host controls"
-            className={`h-9 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition ${
-              drawerOpen && rightTab === 'host'
-                ? 'glass-btn-primary text-white'
-                : 'glass-btn-secondary text-slate-900'
-            }`}
-          >
-            <Shield className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Host</span>
-            {isController && pendingCount > 0 && (
-              <span className="px-1.5 rounded-full text-[10px] bg-amber-400 text-slate-950 font-semibold">
-                {pendingCount}
-              </span>
-            )}
-          </button>
+          {isController && (
+            <button
+              type="button"
+              onClick={() => onToggleDrawerTab('host')}
+              title="Host controls"
+              aria-label="Host controls"
+              className={`h-9 px-2.5 rounded-full border text-xs font-medium inline-flex items-center gap-1 transition ${
+                drawerOpen && rightTab === 'host'
+                  ? 'glass-btn-primary text-white'
+                  : 'glass-btn-secondary text-slate-900'
+              }`}
+            >
+              <Shield className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Host</span>
+              {pendingCount > 0 && (
+                <span className="px-1.5 rounded-full text-[10px] bg-amber-400 text-slate-950 font-semibold">
+                  {pendingCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </div>
     </div>
