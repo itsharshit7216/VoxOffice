@@ -10,7 +10,7 @@
 | --- | --- |
 | **Languages** | TypeScript 5, JavaScript (ES Modules), SQL (PostgreSQL), HTML5, CSS3 |
 | **Frontend** | React 18, Vite 6, Tailwind CSS, React Router v7, TipTap / ProseMirror, Lucide React, Responsive Design, Error Boundaries, Picture-in-Picture (PiP), Accessibility, Keyboard Shortcuts |
-| **Real-Time & Media** | WebRTC (Mesh Audio & Video, Screen Sharing, STUN/ICE Signaling), Web Audio API, Web Speech API, WebSockets (`ws`), Yjs CRDT (`y-protocols`, `lib0`), Real-Time Presence & Awareness, Conflict Resolution |
+| **Real-Time & Media** | WebRTC (Mesh Audio & Video, Screen Sharing, ICE Signaling), Web Audio API, Web Speech API, WebSockets (`ws`), Yjs CRDT (`y-protocols`, `lib0`), Real-Time Presence & Awareness, Conflict Resolution |
 | **Backend & Distributed Systems** | Node.js (>=20), Express.js, RESTful APIs, Supabase Edge Functions (Deno), Redis (`ioredis`, Pub/Sub Event Bus, Distributed Locks, Lua Rate Limiting, Caching), Graceful In-Memory Fallbacks |
 | **Database & Cloud Storage** | PostgreSQL (Supabase), Row-Level Security (RLS), Relational Schema Design & Migrations, Supabase Auth, Supabase Realtime (Postgres Changes), Object Storage, Signed URLs, Audit Logging |
 | **Document Engineering** | OOXML (`.docx` & `.pptx`), `mammoth`, `docx`, `pptxgenjs`, `JSZip`, `fast-xml-parser`, Multer, Bidirectional Import/Export & Layout Preservation |
