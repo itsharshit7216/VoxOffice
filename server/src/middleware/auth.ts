@@ -77,7 +77,10 @@ export async function requireAuth(
   next();
 }
 
-export function signRoomSessionToken(payload: Record<string, unknown>, expiresIn: '24h' | '1h' = '24h'): string {
+export function signRoomSessionToken(
+  payload: Record<string, unknown>,
+  expiresIn: '24h' | '12h' | '1h' = '24h'
+): string {
   return jwt.sign(payload, JWT_SECRET, { algorithm: 'HS256', expiresIn });
 }
 

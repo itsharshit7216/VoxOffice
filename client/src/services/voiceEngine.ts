@@ -41,6 +41,7 @@ export class VoiceEngine {
     level: number;
     micMode: 'pending' | 'live' | 'listen-only' | 'test-tone';
     error: string | null;
+    isPermissionDenied?: boolean;
   }) => void;
 
   private policies: RoomPolicies | null = null;
@@ -122,7 +123,10 @@ export class VoiceEngine {
       this.micMode = 'listen-only';
       this.muted = true;
       const detail = describeMicrophoneError(err);
-      this.emitState(`${detail.message} Joined in Listen-Only mode.`);
+      this.emitState(
+        `${detail.message} Joined in Listen-Only mode.`,
+        detail.isPermissionDenied
+      );
     }
   }
 
@@ -450,13 +454,14 @@ export class VoiceEngine {
     }
   }
 
-  private emitState(error: string | null): void {
+  private emitState(error: string | null, isPermissionDenied = false): void {
     this.onStateChange?.({
       muted: this.muted,
       speaking: this.speaking,
       level: this.level,
       micMode: this.micMode,
       error,
+      isPermissionDenied,
     });
   }
 

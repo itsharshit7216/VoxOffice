@@ -9,7 +9,7 @@ import {
   requireAuth,
   verifySupabaseJwt,
 } from '../middleware/auth.js';
-import { createRateLimiter } from '../middleware/rateLimit.js';
+import { createRateLimiter, extractClientIp } from '../middleware/rateLimit.js';
 import {
   downloadRoomExportFromStorage,
   isUserMemberOfRoom,
@@ -31,15 +31,19 @@ import {
   effectiveCanEditSlides,
   effectiveCanUseTools,
   flushRoomYDocs,
+  getGuestRoomInfo,
   getOrLoadRoomByCode,
+  isGuestAuthId,
   isHostOrCoHost,
   joinMeetingRoom,
+  joinMeetingRoomAsGuest,
   recordAudit,
   registerImportedMeetingFile,
   syncRoomParticipantsFromDb,
   updatePreJoinDetails,
   verifySessionToken,
 } from '../services/room.service.js';
+import type { SessionTokenPayload } from '../types/index.js';
 
 export const roomsRouter = Router();
 
@@ -76,6 +80,25 @@ const heavyFileLimiter = createRateLimiter({
   max: env.RATE_LIMIT_HEAVY_MAX,
 });
 
+const guestInfoLimiter = createRateLimiter({
+  name: 'guest-info',
+  windowMs: env.RATE_LIMIT_WINDOW_MS,
+  max: 40,
+});
+
+function readGuestSessionPayload(req: Request): {
+  roomToken: string;
+  payload: SessionTokenPayload;
+} | null {
+  const roomToken = String(req.headers['x-room-token'] || req.body?.roomToken || '').trim();
+  if (!roomToken) return null;
+  const payload = verifySessionToken(roomToken);
+  if (!payload || !payload.guest || !isGuestAuthId(payload.authUserId)) {
+    return null;
+  }
+  return { roomToken, payload };
+}
+
 roomsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const rooms = await listRecentActiveRooms(req.supabase!, req.authUser!.userId, 20);
@@ -85,12 +108,112 @@ roomsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
   }
 });
 
+// Minimal public metadata for unauthenticated visitors opening a meeting link.
+roomsRouter.get('/:code/guest-info', guestInfoLimiter, async (req, res) => {
+  try {
+    const info = await getGuestRoomInfo(null, String(req.params.code));
+    if (!info) {
+      res.status(404).json({ error: 'Meeting room not found.' });
+      return;
+    }
+    res.json(info);
+  } catch {
+    res.status(500).json({ error: 'Failed to load meeting info.' });
+  }
+});
+
+// Join a meeting as an ephemeral guest without creating a Supabase account.
+roomsRouter.post('/:code/guest-join', roomWriteLimiter, async (req, res) => {
+  try {
+    const code = String(req.params.code);
+    const { displayName, passcode, requestedRole } = req.body ?? {};
+    const cleanName = typeof displayName === 'string' ? displayName.trim() : '';
+    if (!cleanName || cleanName.length > 60) {
+      res.status(400).json({ error: 'Display name must be between 1 and 60 characters.' });
+      return;
+    }
+
+    const result = await joinMeetingRoomAsGuest({
+      code,
+      displayName: cleanName,
+      passcode: typeof passcode === 'string' ? passcode : undefined,
+      requestedRole: requestedRole === 'VIEWER' ? 'VIEWER' : 'EDITOR',
+      clientIp: extractClientIp(req),
+    });
+
+    if (result.status === 'ERROR') {
+      res.status(result.code).json({ error: result.error });
+      return;
+    }
+
+    if (result.status === 'WAITING') {
+      res.status(202).json({
+        status: 'WAITING',
+        ticketToken: result.ticketToken,
+        waitId: result.waitId,
+        roomMeta: {
+          code: result.room.code,
+          title: result.room.title,
+          agenda: result.room.agenda,
+        },
+      });
+      return;
+    }
+
+    res.json({
+      status: 'ACTIVE',
+      token: result.token,
+      participantId: result.participant.id,
+      room: buildRoomSnapshot(result.room, result.participant),
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to join meeting as guest.' });
+  }
+});
+
 // Mints a short-lived (60s), single-use opaque ticket for WebSocket upgrade so JWTs never appear in WS URLs.
-roomsRouter.post('/ws-ticket', roomWriteLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+roomsRouter.post('/ws-ticket', roomWriteLimiter, async (req: AuthenticatedRequest, res, next) => {
+  if (!req.headers.authorization) {
+    const guest = readGuestSessionPayload(req);
+    if (!guest) {
+      res.status(401).json({ error: 'Authentication required via Authorization header.' });
+      return;
+    }
+    try {
+      const room = await getOrLoadRoomByCode(null, guest.payload.roomCode);
+      if (!room || room.id !== guest.payload.roomId) {
+        res.status(404).json({ error: 'Meeting room not found.' });
+        return;
+      }
+      if (room.status === 'ENDED') {
+        res.status(410).json({ error: 'Meeting has ended.' });
+        return;
+      }
+      if (room.policies.bannedUserIds?.includes(guest.payload.authUserId)) {
+        res.status(403).json({ error: 'You were removed from this meeting by the host.' });
+        return;
+      }
+      if (!guest.payload.waiting && !room.participants.has(guest.payload.userId)) {
+        res.status(403).json({ error: 'Guest session expired or revoked.' });
+        return;
+      }
+      const minted = await mintWsTicket({
+        roomToken: guest.roomToken,
+        authToken: '',
+        authUserId: guest.payload.authUserId,
+      });
+      res.json(minted);
+    } catch {
+      res.status(500).json({ error: 'Failed to issue WebSocket ticket.' });
+    }
+    return;
+  }
+  next();
+}, requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomToken = String(req.headers['x-room-token'] || req.body?.roomToken || '').trim();
     const payload = verifySessionToken(roomToken);
-    if (!payload || payload.authUserId !== req.authUser!.userId) {
+    if (!payload || payload.guest || payload.authUserId !== req.authUser!.userId) {
       res.status(401).json({ error: 'Invalid room session token.' });
       return;
     }
@@ -189,11 +312,47 @@ roomsRouter.post('/:code/join', roomWriteLimiter, requireAuth, async (req: Authe
   }
 });
 
-roomsRouter.get('/:code/session', requireAuth, async (req: AuthenticatedRequest, res) => {
+roomsRouter.get('/:code/session', async (req: AuthenticatedRequest, res, next) => {
+  if (!req.headers.authorization) {
+    const guest = readGuestSessionPayload(req);
+    if (!guest || guest.payload.waiting) {
+      res.status(401).json({ error: 'Invalid room session.' });
+      return;
+    }
+    try {
+      const room = await getOrLoadRoomByCode(null, String(req.params.code));
+      if (!room || room.id !== guest.payload.roomId) {
+        res.status(404).json({ error: 'Meeting room not found.' });
+        return;
+      }
+      if (room.status === 'ENDED') {
+        res.status(410).json({ error: 'Meeting has ended.' });
+        return;
+      }
+      if (room.policies.bannedUserIds?.includes(guest.payload.authUserId)) {
+        res.status(403).json({ error: 'You were removed from this meeting by the host.' });
+        return;
+      }
+      const participant = room.participants.get(guest.payload.userId);
+      if (!participant) {
+        res.status(403).json({ error: 'Participant no longer in room.' });
+        return;
+      }
+      res.json({
+        participantId: participant.id,
+        room: buildRoomSnapshot(room, participant),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to validate session' });
+    }
+    return;
+  }
+  next();
+}, requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomToken = String(req.headers['x-room-token'] || '');
     const payload = verifySessionToken(roomToken);
-    if (!payload || payload.waiting || payload.authUserId !== req.authUser!.userId) {
+    if (!payload || payload.waiting || payload.guest || payload.authUserId !== req.authUser!.userId) {
       res.status(401).json({ error: 'Invalid room session.' });
       return;
     }
@@ -228,7 +387,42 @@ roomsRouter.get('/:code/session', requireAuth, async (req: AuthenticatedRequest,
   }
 });
 
-roomsRouter.patch('/:code/prejoin', roomWriteLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+roomsRouter.patch('/:code/prejoin', roomWriteLimiter, async (req: AuthenticatedRequest, res, next) => {
+  if (!req.headers.authorization) {
+    const guest = readGuestSessionPayload(req);
+    if (!guest || guest.payload.waiting) {
+      res.status(401).json({ error: 'Invalid room session.' });
+      return;
+    }
+    try {
+      const { displayName, title } = (req.body ?? {}) as {
+        displayName?: unknown;
+        title?: unknown;
+      };
+      const result = await updatePreJoinDetails({
+        sb: null,
+        memberToken: '',
+        authUserId: guest.payload.authUserId,
+        code: String(req.params.code),
+        roomToken: guest.roomToken,
+        displayName: typeof displayName === 'string' ? displayName : undefined,
+        title: typeof title === 'string' ? title : undefined,
+      });
+      if (result.status === 'ERROR') {
+        res.status(result.code).json({ error: result.error });
+        return;
+      }
+      res.json({
+        participantId: result.participant.id,
+        room: buildRoomSnapshot(result.room, result.participant),
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to update meeting setup' });
+    }
+    return;
+  }
+  next();
+}, requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const roomToken = String(req.headers['x-room-token'] || '');
     const { displayName, title } = (req.body ?? {}) as {
@@ -266,6 +460,10 @@ roomsRouter.post('/:code/import/docx', heavyFileLimiter, uploadDocx.single('file
     const payload = verifySessionToken(authHeader.replace(/^Bearer\s+/i, '').trim());
     if (!payload || payload.waiting) {
       res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    if (payload.guest || isGuestAuthId(payload.authUserId)) {
+      res.status(403).json({ error: 'Sign in to import files into this meeting.' });
       return;
     }
     const sbHeader = String(req.headers['x-supabase-token'] || '').trim();
@@ -345,6 +543,10 @@ roomsRouter.post('/:code/import/pptx', heavyFileLimiter, uploadPptx.single('file
     const payload = verifySessionToken(authHeader.replace(/^Bearer\s+/i, '').trim());
     if (!payload || payload.waiting) {
       res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    if (payload.guest || isGuestAuthId(payload.authUserId)) {
+      res.status(403).json({ error: 'Sign in to import files into this meeting.' });
       return;
     }
     const sbHeader = String(req.headers['x-supabase-token'] || '').trim();
@@ -447,6 +649,24 @@ async function authorizeRoomExport(req: Request, roomCode: string) {
       return { error: null, room, sb };
     }
     return { error: 403 as const, room: null, sb: null };
+  }
+
+  // Allow active ephemeral guests to export the current room document/deck
+  if (roomToken) {
+    const payload = verifySessionToken(roomToken);
+    if (payload && !payload.waiting && payload.guest && isGuestAuthId(payload.authUserId)) {
+      const room = await getOrLoadRoomByCode(null, roomCode);
+      if (!room || room.id !== payload.roomId) {
+        return { error: 404 as const, room: null, sb: null };
+      }
+      if (room.policies.bannedUserIds?.includes(payload.authUserId)) {
+        return { error: 403 as const, room: null, sb: null };
+      }
+      if (!room.participants.has(payload.userId)) {
+        return { error: 403 as const, room: null, sb: null };
+      }
+      return { error: null, room, sb: null };
+    }
   }
 
   return { error: 401 as const, room: null, sb: null };

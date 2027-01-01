@@ -19,12 +19,19 @@ import { LoadingSpinner } from '@/components/ui/empty-state';
 import { LoaderOne } from '@/components/ui/loader';
 import { AddPeopleDialog } from '@/components/meeting/AddPeopleDialog';
 import { MicErrorBanner } from '@/components/meeting/MicErrorBanner';
+import {
+  getNetworkBannerState,
+  MediaErrorBanner,
+  NetworkStatusBanner,
+} from '@/components/meeting/StatusBanners';
 import { updateProfilePreferences, updateRoomPreJoin } from '@/services/api';
 import { getAudioPreferences, saveAudioPreferences } from '@/services/audioPrefs';
 import {
   acquireCameraStream,
   describeCameraError,
   listCameraDevices,
+  selectQualityTier,
+  type VideoQualityTier,
 } from '@/services/cameraManager';
 import {
   acquireMicrophoneStream,
@@ -45,6 +52,7 @@ export interface PreJoinPageProps {
   roomToken: string;
   userEmail: string;
   userName: string;
+  isGuest?: boolean;
   onRoomUpdated: (room: RoomSnapshot) => void;
   onDisplayNameUpdated: (nextName: string) => void;
   onJoinNow: () => void;
@@ -117,6 +125,7 @@ export function PreJoinPage({
   roomToken,
   userEmail,
   userName,
+  isGuest = false,
   onRoomUpdated,
   onDisplayNameUpdated,
   onJoinNow,
@@ -147,6 +156,7 @@ export function PreJoinPage({
   const [camEnabled, setCamEnabled] = useState(!initialPrefs.joinCameraOff);
   const [soundEnabled, setSoundEnabled] = useState(initialPrefs.soundEnabled);
   const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
+  const [camPermission, setCamPermission] = useState<MicPermissionState>('unknown');
   const [micDevices, setMicDevices] = useState<DeviceOption[]>([]);
   const [speakerDevices, setSpeakerDevices] = useState<DeviceOption[]>([]);
   const [cameraDevices, setCameraDevices] = useState<DeviceOption[]>([]);
@@ -159,7 +169,17 @@ export function PreJoinPage({
 
   const [micLevel, setMicLevel] = useState(0);
   const [micError, setMicError] = useState<string | null>(null);
+  const [micPermissionDenied, setMicPermissionDenied] = useState(false);
   const [camError, setCamError] = useState<string | null>(null);
+  const [camPermissionDenied, setCamPermissionDenied] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [networkQuality, setNetworkQuality] = useState<{
+    tier: VideoQualityTier;
+    reason: string | null;
+  }>({ tier: 'high', reason: null });
+  const [weakBannerDismissed, setWeakBannerDismissed] = useState(false);
   const [testingSound, setTestingSound] = useState(false);
   const [soundStatus, setSoundStatus] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -218,6 +238,7 @@ export function PreJoinPage({
     async (deviceId: string) => {
       stopCamPreview();
       setCamError(null);
+      setCamPermissionDenied(false);
       try {
         const { stream, usedFallbackDefault } = await acquireCameraStream(deviceId);
         if (usedFallbackDefault) {
@@ -228,9 +249,14 @@ export function PreJoinPage({
         if (camVideoRef.current) {
           camVideoRef.current.srcObject = stream;
         }
+        setCamPermission('granted');
         await refreshDevices();
       } catch (err) {
         const detail = describeCameraError(err);
+        if (detail.isPermissionDenied) {
+          setCamPermission('denied');
+        }
+        setCamPermissionDenied(detail.isPermissionDenied);
         setCamEnabled(false);
         setCamError(detail.message);
       }
@@ -242,6 +268,7 @@ export function PreJoinPage({
     async (deviceId: string) => {
       stopMicPreview();
       setMicError(null);
+      setMicPermissionDenied(false);
 
       try {
         const { stream, usedFallbackDefault } = await acquireMicrophoneStream(deviceId);
@@ -275,6 +302,7 @@ export function PreJoinPage({
         if (detail.isPermissionDenied) {
           setMicPermission('denied');
         }
+        setMicPermissionDenied(detail.isPermissionDenied);
         setMicEnabled(false);
         setMicError(detail.message);
       }
@@ -286,6 +314,7 @@ export function PreJoinPage({
     void refreshDevices();
 
     let permStatus: PermissionStatus | null = null;
+    let camPermStatus: PermissionStatus | null = null;
     if (navigator.permissions?.query) {
       void navigator.permissions
         .query({ name: 'microphone' as PermissionName })
@@ -297,10 +326,59 @@ export function PreJoinPage({
           };
         })
         .catch(() => {});
+      void navigator.permissions
+        .query({ name: 'camera' as PermissionName })
+        .then((res) => {
+          camPermStatus = res;
+          setCamPermission(res.state as MicPermissionState);
+          res.onchange = () => {
+            setCamPermission(res.state as MicPermissionState);
+          };
+        })
+        .catch(() => {});
     }
+
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    const netConn = (
+      navigator as Navigator & {
+        connection?: {
+          effectiveType?: string;
+          downlink?: number;
+          rtt?: number;
+          saveData?: boolean;
+          addEventListener?: (type: string, cb: () => void) => void;
+          removeEventListener?: (type: string, cb: () => void) => void;
+        };
+      }
+    ).connection;
+    const syncNetwork = () => {
+      if (!netConn) return;
+      const next = selectQualityTier({
+        effectiveType: netConn.effectiveType ?? null,
+        downlinkMbps: typeof netConn.downlink === 'number' ? netConn.downlink : null,
+        rttMs: typeof netConn.rtt === 'number' ? netConn.rtt : null,
+        saveData: Boolean(netConn.saveData),
+      });
+      setNetworkQuality((prev) => {
+        if (prev.tier !== next.tier || prev.reason !== next.reason) {
+          setWeakBannerDismissed(false);
+        }
+        return next;
+      });
+    };
+    syncNetwork();
+    netConn?.addEventListener?.('change', syncNetwork);
 
     return () => {
       if (permStatus) permStatus.onchange = null;
+      if (camPermStatus) camPermStatus.onchange = null;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      netConn?.removeEventListener?.('change', syncNetwork);
       stopMicPreview();
       stopCamPreview();
     };
@@ -325,6 +403,11 @@ export function PreJoinPage({
   const handleRequestMicPermission = async () => {
     setMicEnabled(true);
     await startMicPreview(selectedMicId);
+  };
+
+  const handleRequestCamPermission = async () => {
+    setCamEnabled(true);
+    await startCamPreview(selectedCameraId);
   };
 
   const handleTestSound = async () => {
@@ -383,8 +466,15 @@ export function PreJoinPage({
     setJoinedAsError(null);
     setSavingJoinedAs(true);
     try {
-      await updateProfilePreferences({ displayName: clean }).catch(() => null);
-      const updated = await updateRoomPreJoin(room.code, roomToken, { displayName: clean });
+      if (!isGuest) {
+        await updateProfilePreferences({ displayName: clean }).catch(() => null);
+      }
+      const updated = await updateRoomPreJoin(
+        room.code,
+        roomToken,
+        { displayName: clean },
+        isGuest
+      );
       onRoomUpdated(updated.room);
       onDisplayNameUpdated(clean);
       setDisplayName(clean);
@@ -427,30 +517,32 @@ export function PreJoinPage({
     };
     saveAudioPreferences(prefs);
 
-    try {
-      await updateProfilePreferences({
-        displayName: pendingName || undefined,
-        defaultMicDeviceId: selectedMicId,
-        joinMuted: !micEnabled,
-      });
-      if (pendingName && pendingName !== displayName) {
-        onDisplayNameUpdated(pendingName);
+    if (!isGuest) {
+      try {
+        await updateProfilePreferences({
+          displayName: pendingName || undefined,
+          defaultMicDeviceId: selectedMicId,
+          joinMuted: !micEnabled,
+        });
+        if (pendingName && pendingName !== displayName) {
+          onDisplayNameUpdated(pendingName);
+        }
+      } catch {
+        // Keep local audio preferences even if offline
       }
-    } catch {
-      // Keep local audio preferences even if offline
     }
 
     const preJoinPatch: { displayName?: string; title?: string } = {};
     if (pendingName && pendingName !== (selfParticipant?.name || displayName)) {
       preJoinPatch.displayName = pendingName;
     }
-    if (isHost && pendingTitle && pendingTitle !== room.title) {
+    if (!isGuest && isHost && pendingTitle && pendingTitle !== room.title) {
       preJoinPatch.title = pendingTitle;
     }
 
     if (Object.keys(preJoinPatch).length > 0) {
       try {
-        const res = await updateRoomPreJoin(room.code, roomToken, preJoinPatch);
+        const res = await updateRoomPreJoin(room.code, roomToken, preJoinPatch, isGuest);
         onRoomUpdated(res.room);
         if (preJoinPatch.displayName) {
           onDisplayNameUpdated(preJoinPatch.displayName);
@@ -479,6 +571,13 @@ export function PreJoinPage({
           ? 'Ask on enable'
           : 'Not checked';
 
+  const networkBanner = getNetworkBannerState({
+    isOnline,
+    videoQuality: networkQuality.tier,
+    weakReason: networkQuality.reason,
+    hasLocalCamera: camEnabled,
+  });
+
   if (submitting) {
     return (
       <div
@@ -493,7 +592,13 @@ export function PreJoinPage({
 
   return (
     <div className="flex-1 flex items-center justify-center min-w-0 bg-transparent p-6 overflow-y-auto">
-      <div className="w-full max-w-4xl space-y-6">
+      <div className="w-full max-w-4xl space-y-4">
+        {networkBanner && (networkBanner.kind !== 'weak' || !weakBannerDismissed) && (
+          <NetworkStatusBanner
+            state={networkBanner}
+            onDismiss={() => setWeakBannerDismissed(true)}
+          />
+        )}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
           {/* Left: Audio, Microphone & Headphone Permission Setup */}
           <section className="lg:col-span-7 rounded-2xl glass-panel p-6 flex flex-col justify-between gap-5">
@@ -625,16 +730,26 @@ export function PreJoinPage({
                 </div>
               </div>
 
-              {micError && (
+              {(micError || micPermission === 'denied') && (
                 <MicErrorBanner
-                  message={micError}
+                  message={
+                    micError ||
+                    'Microphone access is blocked in your browser permissions. Allow it to speak in this meeting.'
+                  }
+                  isPermissionDenied={micPermissionDenied || micPermission === 'denied'}
                   onRetry={() => void handleRequestMicPermission()}
                 />
               )}
-              {camError && (
-                <div className="rounded-xl border border-amber-400/45 bg-amber-500/12 px-3 py-2 text-xs text-amber-950">
-                  {camError}
-                </div>
+              {(camError || camPermission === 'denied') && (
+                <MediaErrorBanner
+                  kind="camera"
+                  message={
+                    camError ||
+                    'Camera access is blocked in your browser permissions. Allow it to share your video in this meeting.'
+                  }
+                  isPermissionDenied={camPermissionDenied || camPermission === 'denied'}
+                  onRetry={() => void handleRequestCamPermission()}
+                />
               )}
 
               {/* Device selectors & Test sound button */}
@@ -908,13 +1023,21 @@ export function PreJoinPage({
                         Cancel
                       </button>
                     </div>
-                    <div className="text-[11px] text-slate-600 truncate">{userEmail}</div>
+                    <div className="text-[11px] text-slate-600 truncate">
+                      {isGuest ? 'Guest participant' : userEmail}
+                    </div>
                     {joinedAsError && <p className="text-[11px] text-rose-600">{joinedAsError}</p>}
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs">
                     <span className="font-semibold text-slate-900">{displayName}</span>
-                    <span className="text-[11px] text-slate-600 truncate">({userEmail})</span>
+                    {isGuest ? (
+                      <span className="rounded px-1.5 py-0.5 text-[10px] font-medium bg-slate-500/15 text-slate-700">
+                        Guest
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-600 truncate">({userEmail})</span>
+                    )}
                   </div>
                 )}
               </div>

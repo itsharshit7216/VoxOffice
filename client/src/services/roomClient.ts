@@ -121,28 +121,52 @@ export class RoomRealtimeClient {
   private reconnectAttempt = 0;
   private lastAwarenessUserKey = '';
   private authUnsubscribe: (() => void) | null = null;
+  private isGuest = false;
   private pendingJsonQueue: Array<Record<string, unknown>> = [];
   private queuedNoticeSent = false;
   private hasUnsyncedDoc = false;
   private hasUnsyncedSlides = false;
 
-  constructor(token: string, events: RoomClientEvents) {
+  constructor(token: string, events: RoomClientEvents, options?: { isGuest?: boolean }) {
     this.token = token;
     this.events = events;
+    this.isGuest = Boolean(options?.isGuest);
 
     this.docYdoc.on('update', this.handleLocalDocUpdate);
     this.slidesYdoc.on('update', this.handleLocalSlidesUpdate);
     this.docAwareness.on('update', this.handleLocalDocAwareness);
     this.slidesAwareness.on('update', this.handleLocalSlidesAwareness);
 
-    const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'TOKEN_REFRESHED' && session?.access_token) {
-        this.sendJson({ type: 'REFRESH_SUPABASE_TOKEN', accessToken: session.access_token });
-      }
-    });
-    this.authUnsubscribe = () => authSub.subscription.unsubscribe();
+    if (!this.isGuest) {
+      const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
+        if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+          this.sendJson({ type: 'REFRESH_SUPABASE_TOKEN', accessToken: session.access_token });
+        }
+      });
+      this.authUnsubscribe = () => authSub.subscription.unsubscribe();
+    }
 
     this.connect();
+  }
+
+  public reconnectNow(): void {
+    if (this.closedManually) return;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempt = 0;
+    if (this.ws && this.ws.readyState !== WebSocket.OPEN) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore close errors
+      }
+      this.ws = null;
+    }
+    if (!this.ws) {
+      this.connect();
+    }
   }
 
   public updateEvents(events: RoomClientEvents): void {
@@ -165,7 +189,7 @@ export class RoomRealtimeClient {
     if (this.closedManually) return;
     this.events.onConnectionStatus?.('connecting');
 
-    void mintWsTicket(this.token)
+    void mintWsTicket(this.token, this.isGuest)
       .then((ticket) => {
         if (this.closedManually) return;
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

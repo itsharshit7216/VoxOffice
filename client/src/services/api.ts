@@ -293,10 +293,100 @@ export async function joinMeetingRoom(input: {
   });
 }
 
+export interface GuestRoomInfo {
+  code: string;
+  title: string;
+  agenda: string;
+  status: 'ACTIVE' | 'ENDED';
+  hasPasscode: boolean;
+  waitingRoomEnabled: boolean;
+  isLocked: boolean;
+  isFull: boolean;
+}
+
+export async function fetchGuestRoomInfo(code: string): Promise<GuestRoomInfo> {
+  const res = await fetch(`/api/rooms/${encodeURIComponent(code.trim())}/guest-info`);
+  const data = (await res.json()) as GuestRoomInfo & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || 'Meeting room not found.');
+  }
+  return data;
+}
+
+export async function joinMeetingAsGuest(input: {
+  code: string;
+  displayName: string;
+  passcode?: string;
+  requestedRole?: 'EDITOR' | 'VIEWER';
+}): Promise<
+  | { status: 'ACTIVE'; token: string; participantId: string; room: RoomSnapshot }
+  | {
+      status: 'WAITING';
+      ticketToken: string;
+      waitId: string;
+      roomMeta: { code: string; title: string; agenda: string };
+    }
+> {
+  const res = await fetch(`/api/rooms/${encodeURIComponent(input.code.trim())}/guest-join`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      displayName: input.displayName.trim(),
+      passcode: input.passcode,
+      requestedRole: input.requestedRole,
+    }),
+  });
+  const data = (await res.json()) as {
+    status?: 'ACTIVE' | 'WAITING';
+    token?: string;
+    participantId?: string;
+    room?: RoomSnapshot;
+    ticketToken?: string;
+    waitId?: string;
+    roomMeta?: { code: string; title: string; agenda: string };
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to join meeting as guest.');
+  }
+  if (data.status === 'WAITING' && data.ticketToken && data.roomMeta) {
+    return {
+      status: 'WAITING',
+      ticketToken: data.ticketToken,
+      waitId: data.waitId || '',
+      roomMeta: data.roomMeta,
+    };
+  }
+  if (data.status === 'ACTIVE' && data.token && data.room) {
+    return {
+      status: 'ACTIVE',
+      token: data.token,
+      participantId: data.participantId || '',
+      room: data.room,
+    };
+  }
+  throw new Error('Unexpected response when joining as guest.');
+}
+
 export async function validateRoomSession(
   code: string,
-  roomToken: string
+  roomToken: string,
+  isGuest = false
 ): Promise<{ participantId: string; room: RoomSnapshot }> {
+  if (isGuest) {
+    const res = await fetch(`/api/rooms/${encodeURIComponent(code.trim())}/session`, {
+      headers: { 'x-room-token': roomToken },
+    });
+    const data = (await res.json()) as {
+      participantId?: string;
+      room?: RoomSnapshot;
+      error?: string;
+    };
+    if (!res.ok || !data.room) {
+      throw new Error(data.error || 'Guest session expired.');
+    }
+    return { participantId: data.participantId || '', room: data.room };
+  }
   return invokeEdgeFunction('voxboard-rooms', {
     action: 'session',
     code,
@@ -304,15 +394,18 @@ export async function validateRoomSession(
   });
 }
 
-export async function mintWsTicket(roomToken: string): Promise<string> {
-  const res = await authFetch('/api/rooms/ws-ticket', {
+export async function mintWsTicket(roomToken: string, isGuest = false): Promise<string> {
+  const init: RequestInit = {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'x-room-token': roomToken,
     },
     body: JSON.stringify({ roomToken }),
-  });
+  };
+  const res = isGuest
+    ? await fetch('/api/rooms/ws-ticket', init)
+    : await authFetch('/api/rooms/ws-ticket', init);
   const data = (await res.json()) as { ticket?: string; error?: string };
   if (!res.ok || !data.ticket) {
     throw new Error(data.error || 'Failed to obtain WebSocket ticket');
@@ -323,16 +416,20 @@ export async function mintWsTicket(roomToken: string): Promise<string> {
 export async function updateRoomPreJoin(
   code: string,
   roomToken: string,
-  patch: { displayName?: string; title?: string }
+  patch: { displayName?: string; title?: string },
+  isGuest = false
 ): Promise<{ participantId: string; room: RoomSnapshot }> {
-  const res = await authFetch(`/api/rooms/${encodeURIComponent(code)}/prejoin`, {
+  const init: RequestInit = {
     method: 'PATCH',
     headers: {
       'Content-Type': 'application/json',
       'x-room-token': roomToken,
     },
     body: JSON.stringify(patch),
-  });
+  };
+  const res = isGuest
+    ? await fetch(`/api/rooms/${encodeURIComponent(code)}/prejoin`, init)
+    : await authFetch(`/api/rooms/${encodeURIComponent(code)}/prejoin`, init);
   const data = (await res.json()) as {
     participantId?: string;
     room?: RoomSnapshot;
@@ -455,15 +552,15 @@ export async function importPptxFile(
 export async function downloadRoomExport(
   code: string,
   format: 'docx' | 'pptx',
-  roomToken?: string
+  roomToken?: string,
+  isGuest = false
 ): Promise<void> {
   const headers: Record<string, string> = {};
   if (roomToken) headers['x-room-token'] = roomToken;
 
-  const res = await authFetch(
-    `/api/rooms/${encodeURIComponent(code)}/export/${format}`,
-    { headers }
-  );
+  const res = isGuest
+    ? await fetch(`/api/rooms/${encodeURIComponent(code)}/export/${format}`, { headers })
+    : await authFetch(`/api/rooms/${encodeURIComponent(code)}/export/${format}`, { headers });
 
   if (res.ok) {
     const blob = await res.blob();
@@ -479,6 +576,10 @@ export async function downloadRoomExport(
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     return;
+  }
+
+  if (isGuest) {
+    throw new Error(`Unable to export .${format} file as guest.`);
   }
 
   // Fallback to short-lived signed Supabase Storage URL via Edge Function for archived meetings

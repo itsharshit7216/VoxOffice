@@ -23,6 +23,7 @@ import {
   CameraManager,
   describeCameraError,
   listCameraDevices,
+  selectQualityTier,
   VIDEO_QUALITY_PROFILES,
   type VideoQualityTier,
 } from '@/services/cameraManager';
@@ -60,6 +61,11 @@ import { MeetingFilesPanel } from './MeetingFilesPanel';
 import { type ActiveMeetingModal, MeetingModals } from './MeetingModals';
 import { ParticipantsPanel } from './ParticipantsPanel';
 import { SlideWorkspace } from './SlideWorkspace';
+import {
+  getNetworkBannerState,
+  MediaErrorBanner,
+  NetworkStatusBanner,
+} from './StatusBanners';
 import { LiveVideoElement, UsersStageGrid } from './UsersStageGrid';
 import { WordWorkspace } from './WordWorkspace';
 
@@ -67,6 +73,7 @@ interface MeetingRoomProps {
   token: string;
   initialParticipantId: string;
   initialRoom: RoomSnapshot;
+  isGuest?: boolean;
   onLeaveRoom: () => void;
 }
 
@@ -116,6 +123,7 @@ export function MeetingRoom({
   token,
   initialParticipantId,
   initialRoom,
+  isGuest = false,
   onLeaveRoom,
 }: MeetingRoomProps) {
   const [room, setRoom] = useState<RoomSnapshot>(initialRoom);
@@ -142,6 +150,19 @@ export function MeetingRoom({
     () => getAudioPreferences().audioOnlyMode
   );
   const [videoQuality, setVideoQuality] = useState<VideoQualityTier>('high');
+  const [weakNetworkReason, setWeakNetworkReason] = useState<string | null>(null);
+  const [weakNetworkDismissed, setWeakNetworkDismissed] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [micIssue, setMicIssue] = useState<{
+    message: string;
+    isPermissionDenied: boolean;
+  } | null>(null);
+  const [camIssue, setCamIssue] = useState<{
+    message: string;
+    isPermissionDenied: boolean;
+  } | null>(null);
   const [pttActive, setPttActive] = useState(false);
 
   const [viewLayout, setViewLayout] = useState<StageViewLayout>('auto');
@@ -209,6 +230,7 @@ export function MeetingRoom({
 
   // Keep participants in sync immediately when someone joins via Edge Function (voxboard-rooms)
   useEffect(() => {
+    if (isGuest) return;
     let cancelled = false;
     let timer: number | null = null;
     let channel: ReturnType<typeof supabase.channel> | null = null;
@@ -273,7 +295,7 @@ export function MeetingRoom({
     let finalEntry = incoming;
     const srcShort = incoming.sourceLang.split('-')[0].toLowerCase();
 
-    if (shouldTranslate && srcShort !== dstLang.toLowerCase()) {
+    if (!isGuest && shouldTranslate && srcShort !== dstLang.toLowerCase()) {
       try {
         const res = await translateSpeechText({
           text: incoming.text,
@@ -296,15 +318,71 @@ export function MeetingRoom({
     }
 
     setCaptionLines((prev) => [...prev.slice(-3), finalEntry]);
+  }, [isGuest]);
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    const netConn = (
+      navigator as Navigator & {
+        connection?: {
+          effectiveType?: string;
+          downlink?: number;
+          rtt?: number;
+          saveData?: boolean;
+          addEventListener?: (type: string, cb: () => void) => void;
+          removeEventListener?: (type: string, cb: () => void) => void;
+        };
+      }
+    ).connection;
+    const syncNetwork = () => {
+      if (!netConn) return;
+      const decision = selectQualityTier({
+        effectiveType: netConn.effectiveType ?? null,
+        downlinkMbps: typeof netConn.downlink === 'number' ? netConn.downlink : null,
+        rttMs: typeof netConn.rtt === 'number' ? netConn.rtt : null,
+        saveData: Boolean(netConn.saveData),
+      });
+      if (decision.tier === 'high') {
+        setWeakNetworkReason(null);
+        setWeakNetworkDismissed(false);
+      } else {
+        setWeakNetworkReason((prev) => {
+          if (prev !== decision.reason) setWeakNetworkDismissed(false);
+          return decision.reason;
+        });
+      }
+    };
+    syncNetwork();
+    netConn?.addEventListener?.('change', syncNetwork);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      netConn?.removeEventListener?.('change', syncNetwork);
+    };
   }, []);
 
   useEffect(() => {
-    const client = new RoomRealtimeClient(token, {});
+    const client = new RoomRealtimeClient(token, {}, { isGuest });
     const voice = new VoiceEngine(client, initialParticipantId, (st) => {
       setMicMuted(st.muted);
       setMicMode(st.micMode);
+      if (st.micMode === 'live') {
+        setMicIssue(null);
+      }
       if (st.error) {
-        pushNotice('warning', st.error);
+        if (st.micMode === 'listen-only') {
+          setMicIssue({
+            message: st.error,
+            isPermissionDenied: Boolean(st.isPermissionDenied),
+          });
+        } else {
+          pushNotice('warning', st.error);
+        }
       }
     });
     const screen = new ScreenShareManager(client, initialParticipantId, {
@@ -328,7 +406,10 @@ export function MeetingRoom({
       },
     });
     const camera = new CameraManager(client, initialParticipantId, {
-      onLocalStream: (stream) => setLocalCameraStream(stream),
+      onLocalStream: (stream) => {
+        setLocalCameraStream(stream);
+        if (stream) setCamIssue(null);
+      },
       onRemoteStream: (userId, stream) => {
         setRemoteCameras((prev) => {
           const next = { ...prev };
@@ -340,11 +421,15 @@ export function MeetingRoom({
       onQualityChange: (tier, reason) => {
         setVideoQuality(tier);
         if (reason) {
+          setWeakNetworkReason(reason);
+          setWeakNetworkDismissed(false);
           pushNotice(
             'warning',
             `${reason} — lowered video quality to ${VIDEO_QUALITY_PROFILES[tier].label}.`
           );
         } else if (tier === 'high') {
+          setWeakNetworkReason(null);
+          setWeakNetworkDismissed(false);
           pushNotice('info', `Network recovered — video quality restored to ${VIDEO_QUALITY_PROFILES[tier].label}.`);
         }
       },
@@ -568,7 +653,11 @@ export function MeetingRoom({
             setCameraDevices(await listCameraDevices());
           })
           .catch((err) => {
-            pushNotice('warning', describeCameraError(err).message);
+            const detail = describeCameraError(err);
+            setCamIssue({
+              message: detail.message,
+              isPermissionDenied: detail.isPermissionDenied,
+            });
           });
       }
     });
@@ -597,7 +686,7 @@ export function MeetingRoom({
       cameraRef.current = null;
       screenRef.current = null;
     };
-  }, [token, initialParticipantId, pushNotice, appendIncomingCaption]);
+  }, [token, initialParticipantId, isGuest, pushNotice, appendIncomingCaption]);
 
   // Web Speech API listener when Live Captions or Translate Speech is enabled
   useEffect(() => {
@@ -813,10 +902,15 @@ export function MeetingRoom({
     void cam
       .startCamera(peerIds, selectedCameraId || undefined)
       .then(async () => {
+        setCamIssue(null);
         setCameraDevices(await listCameraDevices());
       })
       .catch((err) => {
-        pushNotice('warning', describeCameraError(err).message);
+        const detail = describeCameraError(err);
+        setCamIssue({
+          message: detail.message,
+          isPermissionDenied: detail.isPermissionDenied,
+        });
       });
   }, [audioOnlyMode, selfId, selectedCameraId, pushNotice]);
 
@@ -941,6 +1035,10 @@ export function MeetingRoom({
 
   const handleImportFileFromPanel = useCallback(
     async (workspace: 'doc' | 'slides', file: File) => {
+      if (isGuest) {
+        pushNotice('warning', 'Sign in to import files into this meeting.');
+        return;
+      }
       const MAX_BYTES = 10 * 1024 * 1024;
       if (file.size > MAX_BYTES) {
         pushNotice('error', 'File exceeds the 10 MB size limit.');
@@ -975,7 +1073,7 @@ export function MeetingRoom({
         setImportingFileWs(null);
       }
     },
-    [room.code, token, pushNotice]
+    [room.code, token, isGuest, pushNotice]
   );
 
   const handleToggleDrawerTab = (tab: 'host' | 'participants' | 'chat' | 'files') => {
@@ -1011,7 +1109,7 @@ export function MeetingRoom({
   const handleEndedExport = async (format: 'docx' | 'pptx') => {
     setExportingFormat(format);
     try {
-      await downloadRoomExport(room.code, format, token);
+      await downloadRoomExport(room.code, format, token, isGuest);
     } catch (err) {
       pushNotice('error', err instanceof Error ? err.message : `Failed to export .${format}`);
     } finally {
@@ -1059,6 +1157,17 @@ export function MeetingRoom({
     activeParticipants.find((p) => p.isSpeaking && !p.isMuted && p.id !== selfId) ||
     self;
 
+  const networkBanner = getNetworkBannerState({
+    isOnline,
+    connStatus,
+    videoQuality,
+    weakReason: weakNetworkReason,
+    audioOnly: audioOnlyMode,
+    hasLocalCamera: Boolean(localCameraStream),
+  });
+  const showNetworkBanner =
+    Boolean(networkBanner) && (networkBanner!.kind !== 'weak' || !weakNetworkDismissed);
+
   return (
     <div className="relative flex-1 flex flex-col min-w-0 min-h-0 bg-transparent text-slate-900">
       {/* Optional ambient backdrop effect */}
@@ -1074,7 +1183,40 @@ export function MeetingRoom({
       {/* Main Meeting Stage + On-Demand Right Drawer */}
       <div className="relative z-10 flex-1 flex min-h-0">
         <section className="relative flex-1 flex flex-col min-w-0 min-h-0">
-          {(audioOnlyMode || room.policies.isLocked || (localCameraStream && videoQuality !== 'high')) && (
+          {(showNetworkBanner || micIssue || camIssue) && (
+            <div className="no-print shrink-0 px-3 pt-3 z-40 w-full max-w-2xl mx-auto space-y-2">
+              {showNetworkBanner && networkBanner && (
+                <NetworkStatusBanner
+                  state={networkBanner}
+                  onRetry={() => clientRef.current?.reconnectNow()}
+                  onEnableAudioOnly={() => setAudioOnlyEnabled(true)}
+                  onDismiss={() => setWeakNetworkDismissed(true)}
+                />
+              )}
+              {micIssue && (
+                <MediaErrorBanner
+                  kind="mic"
+                  message={micIssue.message}
+                  isPermissionDenied={micIssue.isPermissionDenied}
+                  onRetry={() => {
+                    void voiceRef.current?.initMicrophone(selectedDeviceId || undefined);
+                  }}
+                  onDismiss={() => setMicIssue(null)}
+                />
+              )}
+              {camIssue && (
+                <MediaErrorBanner
+                  kind="camera"
+                  message={camIssue.message}
+                  isPermissionDenied={camIssue.isPermissionDenied}
+                  onRetry={() => toggleCam()}
+                  onDismiss={() => setCamIssue(null)}
+                />
+              )}
+            </div>
+          )}
+
+          {(audioOnlyMode || room.policies.isLocked || (weakNetworkDismissed && localCameraStream && videoQuality !== 'high')) && (
             <div className="no-print absolute top-3 left-3 z-30 flex flex-wrap items-center gap-2">
               {room.policies.isLocked && (
                 <span className="rounded-full border border-rose-400/50 bg-rose-500/18 backdrop-blur-md px-2.5 py-1 text-[11px] font-medium text-rose-950 shadow-sm inline-flex items-center gap-1">
@@ -1090,10 +1232,14 @@ export function MeetingRoom({
                 >
                   Audio-only mode · Turn video back on
                 </button>
-              ) : localCameraStream && videoQuality !== 'high' ? (
-                <span className="rounded-full glass-subpanel px-2.5 py-1 text-[11px] font-medium text-slate-800 shadow-sm">
+              ) : weakNetworkDismissed && localCameraStream && videoQuality !== 'high' ? (
+                <button
+                  type="button"
+                  onClick={() => setWeakNetworkDismissed(false)}
+                  className="rounded-full glass-subpanel px-2.5 py-1 text-[11px] font-medium text-slate-800 shadow-sm"
+                >
                   Low bandwidth · Video {VIDEO_QUALITY_PROFILES[videoQuality].shortLabel}
-                </span>
+                </button>
               ) : null}
             </div>
           )}
@@ -1499,6 +1645,7 @@ export function MeetingRoom({
                   presenter={room.presenter}
                   self={self}
                   canUseTools={canUseTools}
+                  isGuest={isGuest}
                   docLocked={room.policies.docLocked}
                   slidesLocked={room.policies.slidesLocked}
                   pendingChanges={allPendingChanges}
@@ -1618,7 +1765,11 @@ export function MeetingRoom({
               .filter((p) => p.online && p.id !== selfId)
               .map((p) => p.id);
             void cameraRef.current.switchDevice(deviceId, peerIds).catch((err) => {
-              pushNotice('warning', describeCameraError(err).message);
+              const detail = describeCameraError(err);
+              setCamIssue({
+                message: detail.message,
+                isPermissionDenied: detail.isPermissionDenied,
+              });
             });
           }
         }}
@@ -1631,7 +1782,11 @@ export function MeetingRoom({
 
       {/* Notices */}
       {notices.length > 0 && (
-        <div className="no-print fixed top-14 left-1/2 -translate-x-1/2 z-50 space-y-1.5 w-full max-w-md px-4 pointer-events-none">
+        <div
+          className={`no-print fixed top-4 z-50 space-y-1.5 w-full max-w-sm px-4 pointer-events-none transition-all ${
+            drawerOpen ? 'right-[21rem]' : 'right-0'
+          }`}
+        >
           {notices.map((n) => (
             <div
               key={n.id}

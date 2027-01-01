@@ -45,6 +45,14 @@ function sanitizeOtpInput(raw: string): string {
   return raw.replace(/\D/g, '').slice(0, 8);
 }
 
+function getSafeNextPath(search: string): string {
+  const raw = new URLSearchParams(search).get('next') || '';
+  if (raw.startsWith('/room/') && !raw.includes('//') && !raw.includes('\\')) {
+    return raw;
+  }
+  return '/';
+}
+
 export function AuthPage({
   initialMode = 'login',
   hasRecoverySession = false,
@@ -126,7 +134,7 @@ export function AuthPage({
           navigate('/reset-password', { replace: true });
         } else if (res.user) {
           onAuthenticated(res.user);
-          navigate('/', { replace: true });
+          navigate(getSafeNextPath(location.search), { replace: true });
         }
       })
       .catch((err) => {
@@ -169,7 +177,7 @@ export function AuthPage({
     try {
       const user = await loginUser(email, password);
       onAuthenticated(user);
-      navigate('/', { replace: true });
+      navigate(getSafeNextPath(location.search), { replace: true });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Authentication failed';
       if (message.toLowerCase().includes('email not confirmed')) {
@@ -203,7 +211,7 @@ export function AuthPage({
         navigate('/verify-email');
       } else if (res.user) {
         onAuthenticated(res.user);
-        navigate('/', { replace: true });
+        navigate(getSafeNextPath(location.search), { replace: true });
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');
@@ -224,7 +232,7 @@ export function AuthPage({
     try {
       const user = await verifySignupOtp(email, otpCode);
       onAuthenticated(user);
-      navigate('/', { replace: true });
+      navigate(getSafeNextPath(location.search), { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid or expired verification code');
     } finally {

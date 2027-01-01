@@ -27,6 +27,7 @@ interface MeetingFilesPanelProps {
   presenter: PresenterState;
   self: Participant;
   canUseTools: boolean;
+  isGuest?: boolean;
   docLocked: boolean;
   slidesLocked: boolean;
   pendingChanges: PendingFileChangeMeta[];
@@ -43,6 +44,7 @@ export function MeetingFilesPanel({
   presenter,
   self,
   canUseTools,
+  isGuest = false,
   docLocked,
   slidesLocked,
   pendingChanges,
@@ -131,7 +133,8 @@ export function MeetingFilesPanel({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
-            disabled={!canUseTools || (docLocked && !isHost)}
+            disabled={isGuest || !canUseTools || (docLocked && !isHost)}
+            title={isGuest ? 'Sign in to create saved files' : undefined}
             onClick={() => setCreatingWs((prev) => (prev === 'doc' ? null : 'doc'))}
             className="px-2.5 py-1.5 rounded-lg glass-btn-primary disabled:opacity-45 text-white text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
           >
@@ -140,7 +143,8 @@ export function MeetingFilesPanel({
           </button>
           <button
             type="button"
-            disabled={!canUseTools || (slidesLocked && !isHost)}
+            disabled={isGuest || !canUseTools || (slidesLocked && !isHost)}
+            title={isGuest ? 'Sign in to create saved files' : undefined}
             onClick={() => setCreatingWs((prev) => (prev === 'slides' ? null : 'slides'))}
             className="px-2.5 py-1.5 rounded-lg glass-btn-primary disabled:opacity-45 text-white text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
           >
@@ -175,7 +179,8 @@ export function MeetingFilesPanel({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
-            disabled={!canUseTools || (docLocked && !isHost) || importingWorkspace !== null}
+            disabled={isGuest || !canUseTools || (docLocked && !isHost) || importingWorkspace !== null}
+            title={isGuest ? 'Sign in to import saved files' : undefined}
             onClick={() => docxInputRef.current?.click()}
             className="px-2 py-1.5 rounded-lg glass-btn-secondary disabled:opacity-45 text-slate-900 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
           >
@@ -188,7 +193,8 @@ export function MeetingFilesPanel({
           </button>
           <button
             type="button"
-            disabled={!canUseTools || (slidesLocked && !isHost) || importingWorkspace !== null}
+            disabled={isGuest || !canUseTools || (slidesLocked && !isHost) || importingWorkspace !== null}
+            title={isGuest ? 'Sign in to import saved files' : undefined}
             onClick={() => pptxInputRef.current?.click()}
             className="px-2 py-1.5 rounded-lg glass-btn-secondary disabled:opacity-45 text-slate-900 text-[11px] font-medium inline-flex items-center justify-center gap-1 transition"
           >
@@ -416,8 +422,9 @@ export function MeetingFilesPanel({
       </div>
 
       <div className="p-2.5 border-t border-white/30 text-[10px] text-slate-600 leading-snug">
-        Every file you create or import is saved here. Others can open it and request permission
-        from its Controller before committing changes.
+        {isGuest
+          ? 'Guests can open, view, and collaborate on shared files. Sign in to create or import new saved files.'
+          : 'Every file you create or import is saved here. Others can open it and request permission from its Controller before committing changes.'}
       </div>
     </div>
   );

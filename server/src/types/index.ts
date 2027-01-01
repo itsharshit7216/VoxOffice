@@ -120,6 +120,7 @@ export interface Participant {
   canEditSlide: boolean;
   online: boolean;
   joinedAt: number;
+  isGuest?: boolean;
 }
 
 export interface WaitingUser {
@@ -128,6 +129,7 @@ export interface WaitingUser {
   email: string;
   name: string;
   requestedAt: number;
+  isGuest?: boolean;
 }
 
 export interface ChatMessage {
@@ -238,6 +240,7 @@ export interface SessionTokenPayload {
   email: string;
   name: string;
   waiting?: boolean;
+  guest?: boolean;
   iat?: number;
   exp?: number;
 }

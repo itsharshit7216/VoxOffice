@@ -172,6 +172,15 @@ function ParticipantTile({
               Presenter
             </span>
           )}
+          {participant.isGuest && (
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                hasVideo ? 'bg-white/20 text-white' : 'bg-slate-500/15 text-slate-700'
+              }`}
+            >
+              Guest
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1">

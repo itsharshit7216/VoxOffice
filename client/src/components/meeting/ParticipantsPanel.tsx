@@ -134,10 +134,17 @@ export function ParticipantsPanel({
                     <div className="text-xs font-medium text-slate-900 truncate flex items-center gap-1">
                       {p.name}
                       {isMe && <span className="text-[10px] text-slate-600">(you)</span>}
+                      {p.isGuest && (
+                        <span className="rounded px-1 py-0.5 text-[9px] font-semibold bg-slate-500/15 text-slate-700 shrink-0">
+                          Guest
+                        </span>
+                      )}
                       {p.role === 'HOST' && <Crown className="h-3 w-3 text-amber-600" />}
                       {p.handRaised && <Hand className="h-3 w-3 text-amber-600" />}
                     </div>
-                    <div className="text-[10px] text-slate-600 truncate">{p.email || p.role}</div>
+                    <div className="text-[10px] text-slate-600 truncate">
+                      {p.isGuest ? 'Guest' : p.email || p.role}
+                    </div>
                   </div>
                 </div>
 

@@ -248,11 +248,16 @@ export async function updateRoomGovernance(
   return true;
 }
 
+function isGuestAuthId(authUserId: string | null | undefined): boolean {
+  return typeof authUserId === 'string' && authUserId.startsWith('guest:');
+}
+
 export async function upsertParticipant(
   sb: SbClient,
   p: Participant,
   throwOnError = false
 ): Promise<void> {
+  if (p.isGuest || isGuestAuthId(p.authUserId)) return;
   const { error } = await sb.from('participants').upsert(
     {
       id: p.id,
@@ -277,6 +282,7 @@ export async function upsertParticipant(
 }
 
 export async function deleteParticipant(sb: SbClient, participantId: string): Promise<void> {
+  if (participantId.startsWith('gst-')) return;
   const { error } = await sb.from('participants').delete().eq('id', participantId);
   if (error) console.error('[Supabase] deleteParticipant failed:', error.message);
 }
@@ -407,7 +413,10 @@ export async function upsertMeetingFile(
       owner_user_id: file.ownerAuthUserId,
       owner_name: file.ownerName,
       controller_participant_id: file.controllerId,
-      controller_user_id: file.controllerAuthUserId,
+      controller_user_id:
+        file.controllerAuthUserId && !isGuestAuthId(file.controllerAuthUserId)
+          ? file.controllerAuthUserId
+          : null,
       controller_name: file.controllerName,
       share_settings_json: file.shareSettings as unknown as NonNullable<Json>,
       created_at: new Date(file.createdAt).toISOString(),
@@ -440,6 +449,7 @@ export async function insertChatMessage(
   msg: ChatMessage,
   senderUserId: string
 ): Promise<boolean> {
+  if (isGuestAuthId(senderUserId)) return false;
   const { error } = await sb.from('chat_messages').insert({
     id: msg.id,
     room_id: msg.roomId,
@@ -501,10 +511,11 @@ export async function insertAuditLog(
   entry: AuditEntry,
   actorUserId?: string | null
 ): Promise<void> {
+  const safeActorUserId = actorUserId && !isGuestAuthId(actorUserId) ? actorUserId : null;
   const { error } = await sb.from('audit_logs').insert({
     id: entry.id,
     room_id: entry.roomId,
-    actor_user_id: actorUserId ?? null,
+    actor_user_id: safeActorUserId,
     actor_name: entry.actorName,
     action: entry.action,
     details: entry.details,

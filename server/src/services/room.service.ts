@@ -340,6 +340,27 @@ function hasAnyConnectedParticipant(room: RoomRuntime): boolean {
   return room.remoteOnline.size > 0;
 }
 
+export interface GuestRoomInfo {
+  code: string;
+  title: string;
+  agenda: string;
+  status: 'ACTIVE' | 'ENDED';
+  hasPasscode: boolean;
+  waitingRoomEnabled: boolean;
+  isLocked: boolean;
+  isFull: boolean;
+}
+
+export function isGuestAuthId(authUserId: string | null | undefined): boolean {
+  return typeof authUserId === 'string' && authUserId.startsWith('guest:');
+}
+
+export function isGuestParticipant(
+  p: Pick<Participant, 'isGuest' | 'authUserId'> | null | undefined
+): boolean {
+  return Boolean(p?.isGuest) || isGuestAuthId(p?.authUserId);
+}
+
 function sanitizeRemoteParticipant(roomId: string, raw: unknown): Participant | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -348,14 +369,15 @@ function sanitizeRemoteParticipant(roomId: string, raw: unknown): Participant | 
   if (!id || !authUserId) return null;
   const rawRole = String(obj.role ?? 'EDITOR') as Role;
   const role: Role = VALID_ROLES.has(rawRole) ? rawRole : 'EDITOR';
+  const isGuest = Boolean(obj.isGuest) || isGuestAuthId(authUserId);
   return {
     id,
     authUserId,
     roomId,
-    email: typeof obj.email === 'string' ? obj.email.slice(0, 200) : '',
+    email: isGuest ? '' : typeof obj.email === 'string' ? obj.email.slice(0, 200) : '',
     name: typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 80) : 'Participant',
     color: typeof obj.color === 'string' && obj.color.trim() ? obj.color.trim().slice(0, 24) : COLLAB_COLORS[0],
-    role,
+    role: isGuest && (role === 'HOST' || role === 'CO_HOST') ? 'EDITOR' : role,
     canSpeak: Boolean(obj.canSpeak),
     forceMuted: Boolean(obj.forceMuted),
     isMuted: obj.isMuted !== undefined ? Boolean(obj.isMuted) : true,
@@ -368,6 +390,7 @@ function sanitizeRemoteParticipant(roomId: string, raw: unknown): Participant | 
     canEditSlide: Boolean(obj.canEditSlide),
     online: true,
     joinedAt: typeof obj.joinedAt === 'number' ? obj.joinedAt : Date.now(),
+    ...(isGuest ? { isGuest: true } : {}),
   };
 }
 
@@ -916,8 +939,11 @@ function generateRoomCode(): string {
   return `${prefix}-${suffix}`;
 }
 
-export function signSessionToken(payload: SessionTokenPayload): string {
-  return signRoomSessionToken(payload as unknown as Record<string, unknown>);
+export function signSessionToken(
+  payload: SessionTokenPayload,
+  expiresIn: '24h' | '12h' | '1h' = '24h'
+): string {
+  return signRoomSessionToken(payload as unknown as Record<string, unknown>, expiresIn);
 }
 
 export function verifySessionToken(token: string): SessionTokenPayload | null {
@@ -1840,7 +1866,7 @@ export function recordAudit(
 
   const sb = sbOverride ?? getPersistenceClient(room);
   if (sb) {
-    void insertAuditLog(sb, entry, actorUserId);
+    void insertAuditLog(sb, entry, isGuestAuthId(actorUserId) ? null : actorUserId);
   }
 }
 
@@ -2103,27 +2129,192 @@ export async function joinMeetingRoom(input: {
   return { status: 'ACTIVE', token, participant, room };
 }
 
+export async function getGuestRoomInfo(
+  sb: SbClient | null,
+  code: string
+): Promise<GuestRoomInfo | null> {
+  const cleanCode = code.trim().toUpperCase();
+  if (!cleanCode) return null;
+
+  for (const room of activeRooms.values()) {
+    if (room.code.toUpperCase() === cleanCode) {
+      return {
+        code: room.code,
+        title: room.title,
+        agenda: room.agenda,
+        status: room.status,
+        hasPasscode: room.hasPasscode,
+        waitingRoomEnabled: Boolean(room.policies.waitingRoomEnabled),
+        isLocked: Boolean(room.policies.isLocked),
+        isFull: room.participants.size >= MAX_ROOM_PARTICIPANTS,
+      };
+    }
+  }
+
+  const client = sb ?? supabaseAdmin;
+  if (!client) return null;
+  const row = await getRoomByCode(client, cleanCode);
+  if (!row) return null;
+  const participants = await loadParticipantsForRoom(client, row.id);
+  return {
+    code: row.code,
+    title: row.title,
+    agenda: row.agenda,
+    status: row.status,
+    hasPasscode: row.has_passcode,
+    waitingRoomEnabled: Boolean(row.policies_json?.waitingRoomEnabled),
+    isLocked: Boolean(row.policies_json?.isLocked),
+    isFull: participants.length >= MAX_ROOM_PARTICIPANTS,
+  };
+}
+
+export async function joinMeetingRoomAsGuest(input: {
+  sb?: SbClient | null;
+  code: string;
+  displayName: string;
+  passcode?: string;
+  requestedRole?: 'EDITOR' | 'VIEWER';
+  clientIp?: string;
+}): Promise<
+  | { status: 'ACTIVE'; token: string; participant: Participant; room: RoomRuntime }
+  | { status: 'WAITING'; ticketToken: string; waitId: string; room: RoomRuntime }
+  | { status: 'ERROR'; code: number; error: string }
+> {
+  const cleanName = typeof input.displayName === 'string' ? input.displayName.trim().slice(0, 60) : '';
+  if (!cleanName) {
+    return { status: 'ERROR', code: 400, error: 'Display name is required.' };
+  }
+
+  const client = input.sb ?? supabaseAdmin;
+  const room = await getOrLoadRoomByCode(client, input.code);
+  if (!room) {
+    return { status: 'ERROR', code: 404, error: 'Room not found.' };
+  }
+  if (room.status === 'ENDED') {
+    return { status: 'ERROR', code: 410, error: 'Meeting has ended.' };
+  }
+  if (room.policies.isLocked) {
+    return {
+      status: 'ERROR',
+      code: 423,
+      error: 'Meeting is locked by the host.',
+    };
+  }
+  if (room.participants.size >= MAX_ROOM_PARTICIPANTS) {
+    return {
+      status: 'ERROR',
+      code: 409,
+      error: `Meeting is full (maximum ${MAX_ROOM_PARTICIPANTS} participants).`,
+    };
+  }
+
+  if (room.hasPasscode) {
+    if (!input.passcode?.trim()) {
+      return { status: 'ERROR', code: 401, error: 'Passcode required.' };
+    }
+    const attemptLimit = await consumeDistributedRateLimit(
+      `pass:${room.id}:ip:${input.clientIp || 'guest'}`,
+      300_000,
+      5
+    );
+    if (!attemptLimit.allowed) {
+      return {
+        status: 'ERROR',
+        code: 429,
+        error: 'Too many passcode attempts. Please wait before trying again.',
+      };
+    }
+    if (!client) {
+      return { status: 'ERROR', code: 401, error: 'Passcode verification unavailable.' };
+    }
+    const storedHash = await getRoomPasscodeHash(client, room.id);
+    const valid = storedHash ? verifyPasscodeHash(input.passcode, storedHash) : false;
+    if (!valid) {
+      return { status: 'ERROR', code: 401, error: 'Invalid passcode.' };
+    }
+  }
+
+  const guestAuthUserId = `guest:${crypto.randomUUID()}`;
+
+  if (room.policies.waitingRoomEnabled) {
+    const waitId = `wait-${crypto.randomUUID().slice(0, 10)}`;
+    const waitEntry: WaitingUser = {
+      id: waitId,
+      authUserId: guestAuthUserId,
+      email: '',
+      name: cleanName,
+      requestedAt: Date.now(),
+      isGuest: true,
+    };
+    room.waitingRoom.set(waitId, waitEntry);
+    recordAudit(room, cleanName, 'ENTERED_LOBBY', 'Guest', null, client ?? undefined);
+    broadcastRoomSnapshot(room);
+
+    const ticketToken = signSessionToken(
+      {
+        roomId: room.id,
+        roomCode: room.code,
+        userId: waitId,
+        authUserId: guestAuthUserId,
+        email: '',
+        name: cleanName,
+        waiting: true,
+        guest: true,
+      },
+      '1h'
+    );
+    return { status: 'WAITING', ticketToken, waitId, room };
+  }
+
+  const role: Role = input.requestedRole === 'VIEWER' ? 'VIEWER' : 'EDITOR';
+  const participant = await addParticipantToRoom(
+    room,
+    guestAuthUserId,
+    '',
+    cleanName,
+    role,
+    client ?? undefined,
+    { isGuest: true }
+  );
+  const token = signSessionToken(
+    {
+      roomId: room.id,
+      roomCode: room.code,
+      userId: participant.id,
+      authUserId: participant.authUserId,
+      email: '',
+      name: participant.name,
+      guest: true,
+    },
+    '12h'
+  );
+  return { status: 'ACTIVE', token, participant, room };
+}
+
 async function addParticipantToRoom(
   room: RoomRuntime,
   authUserId: string,
   email: string,
   name: string,
   role: Role,
-  sbOverride?: SbClient
+  sbOverride?: SbClient,
+  options?: { isGuest?: boolean }
 ): Promise<Participant> {
-  const userId = `usr-${crypto.randomUUID().slice(0, 10)}`;
+  const isGuest = Boolean(options?.isGuest) || isGuestAuthId(authUserId);
+  const userId = `${isGuest ? 'gst' : 'usr'}-${crypto.randomUUID().slice(0, 10)}`;
   const color = COLLAB_COLORS[room.participants.size % COLLAB_COLORS.length];
-  const isEditorCapable = role !== 'VIEWER';
+  const safeRole: Role = isGuest && (role === 'HOST' || role === 'CO_HOST') ? 'EDITOR' : role;
+  const isEditorCapable = safeRole !== 'VIEWER';
 
   const participant: Participant = {
     id: userId,
     authUserId,
     roomId: room.id,
-    email,
+    email: isGuest ? '' : email,
     name,
     color,
-    role,
-    canSpeak: room.policies.allowSelfUnmute || isHostOrCoHost(role) || role === 'PRESENTER',
+    role: safeRole,
+    canSpeak: room.policies.allowSelfUnmute || isHostOrCoHost(safeRole) || safeRole === 'PRESENTER',
     forceMuted: false,
     isMuted: true,
     isSpeaking: false,
@@ -2134,20 +2325,28 @@ async function addParticipantToRoom(
     canEditSlide: isEditorCapable,
     online: false,
     joinedAt: Date.now(),
+    ...(isGuest ? { isGuest: true } : {}),
   };
 
   room.participants.set(participant.id, participant);
   const sb = sbOverride ?? getPersistenceClient(room);
-  if (sb) {
+  if (sb && !isGuest) {
     await upsertParticipant(sb, participant, true);
   }
-  recordAudit(room, participant.name, 'JOINED_MEETING', `${role}`, authUserId, sb ?? undefined);
+  recordAudit(
+    room,
+    participant.name,
+    'JOINED_MEETING',
+    isGuest ? `${safeRole} (guest)` : `${safeRole}`,
+    isGuest ? null : authUserId,
+    sb ?? undefined
+  );
   broadcastRoomSnapshot(room);
   return participant;
 }
 
 export async function updatePreJoinDetails(input: {
-  sb: SbClient;
+  sb: SbClient | null;
   memberToken: string;
   authUserId: string;
   code: string;
@@ -2180,7 +2379,7 @@ export async function updatePreJoinDetails(input: {
   }
 
   let actor = room.participants.get(payload.userId);
-  if (!actor) {
+  if (!actor && input.sb && !payload.guest) {
     await syncRoomParticipantsFromDb(room, input.sb, { force: true });
     actor = room.participants.get(payload.userId);
   }
@@ -2194,12 +2393,22 @@ export async function updatePreJoinDetails(input: {
       return { status: 'ERROR', code: 400, error: 'Meeting name cannot be empty.' };
     }
     if (cleanTitle !== room.title) {
-      if (!isHostOrCoHost(actor.role)) {
+      if (isGuestParticipant(actor) || !isHostOrCoHost(actor.role)) {
         return { status: 'ERROR', code: 403, error: 'Only host can name the meeting.' };
       }
       room.title = cleanTitle;
-      await updateRoomGovernance(input.sb, room.id, { title: cleanTitle });
-      recordAudit(room, actor.name, 'MEETING_UPDATED', cleanTitle, actor.authUserId, input.sb);
+      const writerSb = input.sb ?? getPersistenceClient(room);
+      if (writerSb) {
+        await updateRoomGovernance(writerSb, room.id, { title: cleanTitle });
+      }
+      recordAudit(
+        room,
+        actor.name,
+        'MEETING_UPDATED',
+        cleanTitle,
+        actor.authUserId,
+        writerSb ?? undefined
+      );
     }
   }
 
@@ -2210,10 +2419,15 @@ export async function updatePreJoinDetails(input: {
     }
     if (cleanName !== actor.name) {
       actor.name = cleanName;
-      const writerSb = isHostOrCoHost(actor.role)
-        ? input.sb
-        : getPersistenceClient(room) ?? input.sb;
-      await upsertParticipant(writerSb, actor);
+      if (!isGuestParticipant(actor)) {
+        const writerSb =
+          isHostOrCoHost(actor.role) && input.sb
+            ? input.sb
+            : getPersistenceClient(room) ?? input.sb;
+        if (writerSb) {
+          await upsertParticipant(writerSb, actor);
+        }
+      }
     }
   }
 
@@ -2226,8 +2440,9 @@ export async function handleWaitingSocketConnection(
   payload: SessionTokenPayload,
   authToken = ''
 ): Promise<void> {
+  const isGuest = Boolean(payload.guest) || isGuestAuthId(payload.authUserId);
   let verifiedAuthToken = '';
-  if (authToken) {
+  if (!isGuest && authToken) {
     const verified = await verifySupabaseJwt(authToken);
     if (verified && verified.userId === payload.authUserId) {
       verifiedAuthToken = authToken;
@@ -2247,9 +2462,10 @@ export async function handleWaitingSocketConnection(
       waitEntry = {
         id: payload.userId,
         authUserId: payload.authUserId,
-        email: payload.email,
+        email: isGuest ? '' : payload.email,
         name: payload.name,
         requestedAt: Date.now(),
+        ...(isGuest ? { isGuest: true } : {}),
       };
       room.waitingRoom.set(payload.userId, waitEntry);
       broadcastRoomSnapshot(room);
@@ -2393,8 +2609,9 @@ export async function handleActiveSocketConnection(
     ws.off('close', earlyCloseListener);
   };
 
+  const isGuest = Boolean(payload.guest) || isGuestAuthId(payload.authUserId);
   let verifiedAuthToken = '';
-  if (authToken) {
+  if (!isGuest && authToken) {
     const verified = await verifySupabaseJwt(authToken);
     if (verified && verified.userId === payload.authUserId) {
       verifiedAuthToken = authToken;
@@ -2418,8 +2635,14 @@ export async function handleActiveSocketConnection(
     ws.close(4010, 'Meeting ended');
     return;
   }
+  if (room.policies.bannedUserIds?.includes(payload.authUserId)) {
+    cleanupEarlyListeners();
+    sendJson(ws, { type: 'KICKED', reason: 'You were removed from this meeting by the host.' });
+    ws.close(4003, 'Removed by host');
+    return;
+  }
   let participant = room.participants.get(payload.userId);
-  if (!participant) {
+  if (!participant && !isGuest) {
     // Participants may join via the Supabase Edge Function (`voxboard-rooms`) without touching this Node cache yet.
     await syncRoomParticipantsFromDb(room, sb, { force: true });
     participant = room.participants.get(payload.userId);
@@ -2647,6 +2870,7 @@ async function handleJsonClientMessage(
   const sb = getPersistenceClient(room, actor.id);
 
   if (type === 'REFRESH_SUPABASE_TOKEN') {
+    if (isGuestParticipant(actor)) return;
     const tok = String(msg.accessToken ?? '').trim();
     if (!tok) return;
     const verified = await verifySupabaseJwt(tok);
@@ -2994,6 +3218,14 @@ async function handleJsonClientMessage(
 
   if (type === 'CREATE_MEETING_FILE') {
     if (room.status === 'ENDED') return;
+    if (isGuestParticipant(actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Sign in to create saved meeting files.',
+      });
+      return;
+    }
     if (!effectiveCanUseTools(room, actor)) {
       sendJson(ws, {
         type: 'HOST_NOTICE',
@@ -3121,6 +3353,14 @@ async function handleJsonClientMessage(
 
   if (type === 'RENAME_MEETING_FILE') {
     if (room.status === 'ENDED') return;
+    if (isGuestParticipant(actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Sign in to rename saved meeting files.',
+      });
+      return;
+    }
     const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
     const nextTitle = typeof msg.title === 'string' ? msg.title.trim().slice(0, 100) : '';
     if (!fileId || !nextTitle) return;
@@ -3150,6 +3390,14 @@ async function handleJsonClientMessage(
 
   if (type === 'DELETE_MEETING_FILE') {
     if (room.status === 'ENDED') return;
+    if (isGuestParticipant(actor)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Sign in to delete saved meeting files.',
+      });
+      return;
+    }
     const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
     if (!fileId) return;
     const fileRecord = room.files.get(fileId);
@@ -3570,7 +3818,9 @@ async function handleJsonClientMessage(
       createdAt: Date.now(),
     };
     room.chat.push(chatMsg);
-    if (sb) void trackRoomWrite(room, insertChatMessage(sb, chatMsg, actor.authUserId));
+    if (sb && !isGuestParticipant(actor)) {
+      void trackRoomWrite(room, insertChatMessage(sb, chatMsg, actor.authUserId));
+    }
     if (isDecision) {
       recordAudit(room, actor.name, 'DECISION_RECORDED', content.slice(0, 80), actor.authUserId);
     }
@@ -4066,6 +4316,14 @@ async function handleHostAction(
       });
       return;
     }
+    if (newRole === 'CO_HOST' && isGuestParticipant(target)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Guests must sign in before being promoted to Co-Host.',
+      });
+      return;
+    }
     target.role = newRole;
     if (newRole === 'VIEWER') {
       target.canEditDoc = false;
@@ -4133,6 +4391,14 @@ async function handleHostAction(
     if (actor.role !== 'HOST') return;
     const target = room.participants.get(String(msg.targetUserId ?? ''));
     if (!target || target.id === actor.id) return;
+    if (isGuestParticipant(target)) {
+      sendJson(ws, {
+        type: 'HOST_NOTICE',
+        level: 'warning',
+        message: 'Host role cannot be transferred to a guest account.',
+      });
+      return;
+    }
     actor.role = 'CO_HOST';
     target.role = 'HOST';
     target.canSpeak = true;
@@ -4240,54 +4506,79 @@ async function handleHostAction(
       return;
     }
     const role: Role = msg.role === 'VIEWER' ? 'VIEWER' : 'EDITOR';
+    const isGuest = Boolean(waitUser.isGuest) || isGuestAuthId(waitUser.authUserId);
     room.waitingRoom.delete(waitId);
     const participant = await addParticipantToRoom(
       room,
       waitUser.authUserId,
-      waitUser.email,
+      isGuest ? '' : waitUser.email,
       waitUser.name,
       role,
-      sb ?? undefined
+      sb ?? undefined,
+      { isGuest }
     );
-    const token = signSessionToken({
-      roomId: room.id,
-      roomCode: room.code,
-      userId: participant.id,
-      authUserId: participant.authUserId,
-      email: participant.email,
-      name: participant.name,
-    });
-    const waitConn = room.waitingSockets.get(waitId);
-    if (waitConn) {
-      sendJson(waitConn.ws, { type: 'ADMITTED', token, participantId: participant.id });
-      waitConn.ws.close(1000, 'Admitted');
-      room.waitingSockets.delete(waitId);
-    }
-    recordAudit(room, actor.name, 'ADMITTED', `${waitUser.name} (${role})`, actor.authUserId);
-    broadcastRoomSnapshot(room);
-    return;
-  }
-
-  if (action === 'ADMIT_ALL_WAITING') {
-    const entries = Array.from(room.waitingRoom.values());
-    for (const w of entries) {
-      room.waitingRoom.delete(w.id);
-      const participant = await addParticipantToRoom(
-        room,
-        w.authUserId,
-        w.email,
-        w.name,
-        'EDITOR',
-        sb ?? undefined
-      );
-      const token = signSessionToken({
+    const token = signSessionToken(
+      {
         roomId: room.id,
         roomCode: room.code,
         userId: participant.id,
         authUserId: participant.authUserId,
         email: participant.email,
         name: participant.name,
-      });
+        ...(isGuest ? { guest: true } : {}),
+      },
+      isGuest ? '12h' : '24h'
+    );
+    const waitConn = room.waitingSockets.get(waitId);
+    if (waitConn) {
+      sendJson(waitConn.ws, { type: 'ADMITTED', token, participantId: participant.id });
+      waitConn.ws.close(1000, 'Admitted');
+      room.waitingSockets.delete(waitId);
+    }
+    recordAudit(room, actor.name, 'ADMITTED', `${waitUser.name} (${role}${isGuest ? ', guest' : ''})`, actor.authUserId);
+    broadcastRoomSnapshot(room);
+    return;
+  }
+
+  if (action === 'ADMIT_ALL_WAITING') {
+    const entries = Array.from(room.waitingRoom.values());
+    let admittedCount = 0;
+    for (const w of entries) {
+      const alreadyJoined = Array.from(room.participants.values()).some(
+        (p) => p.authUserId === w.authUserId
+      );
+      if (!alreadyJoined && room.participants.size >= MAX_ROOM_PARTICIPANTS) {
+        sendJson(ws, {
+          type: 'HOST_NOTICE',
+          level: 'warning',
+          message: `Meeting reached maximum capacity (${MAX_ROOM_PARTICIPANTS} participants).`,
+        });
+        break;
+      }
+      const isGuest = Boolean(w.isGuest) || isGuestAuthId(w.authUserId);
+      room.waitingRoom.delete(w.id);
+      const participant = await addParticipantToRoom(
+        room,
+        w.authUserId,
+        isGuest ? '' : w.email,
+        w.name,
+        'EDITOR',
+        sb ?? undefined,
+        { isGuest }
+      );
+      admittedCount += 1;
+      const token = signSessionToken(
+        {
+          roomId: room.id,
+          roomCode: room.code,
+          userId: participant.id,
+          authUserId: participant.authUserId,
+          email: participant.email,
+          name: participant.name,
+          ...(isGuest ? { guest: true } : {}),
+        },
+        isGuest ? '12h' : '24h'
+      );
       const waitConn = room.waitingSockets.get(w.id);
       if (waitConn) {
         sendJson(waitConn.ws, { type: 'ADMITTED', token, participantId: participant.id });
@@ -4295,7 +4586,7 @@ async function handleHostAction(
         room.waitingSockets.delete(w.id);
       }
     }
-    recordAudit(room, actor.name, 'ADMITTED_ALL', `${entries.length} guests`, actor.authUserId);
+    recordAudit(room, actor.name, 'ADMITTED_ALL', `${admittedCount} guests`, actor.authUserId);
     broadcastRoomSnapshot(room);
     return;
   }

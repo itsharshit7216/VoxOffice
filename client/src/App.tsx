@@ -21,12 +21,15 @@ import {
 } from '@/components/ui/sidebar';
 import { ArchitecturePage } from '@/pages/ArchitecturePage';
 import { AuthPage } from '@/pages/AuthPage';
+import { GuestJoinPage, type GuestJoinResult } from '@/pages/GuestJoinPage';
 import { HistoryPage } from '@/pages/HistoryPage';
 import { HomePage } from '@/pages/HomePage';
 import { PreJoinPage } from '@/pages/PreJoinPage';
 import { SystemPage } from '@/pages/SystemPage';
 import {
   fetchCurrentUser,
+  fetchGuestRoomInfo,
+  type GuestRoomInfo,
   joinMeetingRoom,
   mintWsTicket,
   signOutUser,
@@ -59,6 +62,10 @@ const RECENT_LEFT_MEETING_KEY = 'voxboard_recent_left_meeting';
 
 function getRoomTokenKey(code: string): string {
   return `voxboard_room_${code.toUpperCase()}`;
+}
+
+function getGuestFlagKey(code: string): string {
+  return `voxboard_guest_${code.toUpperCase()}`;
 }
 
 function loadRecentLeftMeeting(): RecentMeetingInfo | null {
@@ -147,10 +154,12 @@ function RecentMeetingRejoinPopup({
 
 function WaitingRoomScreen({
   waiting,
+  isGuest = false,
   onAdmitted,
   onCancel,
 }: {
   waiting: WaitingState;
+  isGuest?: boolean;
   onAdmitted: (session: ActiveRoomSession) => void;
   onCancel: () => void;
 }) {
@@ -160,7 +169,7 @@ function WaitingRoomScreen({
     let ws: WebSocket | null = null;
     let cancelled = false;
 
-    void mintWsTicket(waiting.ticketToken)
+    void mintWsTicket(waiting.ticketToken, isGuest)
       .then((ticket) => {
         if (cancelled) return;
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -171,7 +180,7 @@ function WaitingRoomScreen({
             const msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
             if (msg.type === 'ADMITTED') {
               const roomToken = String(msg.token);
-              const session = await validateRoomSession(waiting.roomCode, roomToken);
+              const session = await validateRoomSession(waiting.roomCode, roomToken, isGuest);
               onAdmitted({
                 token: roomToken,
                 participantId: session.participantId,
@@ -195,7 +204,7 @@ function WaitingRoomScreen({
       cancelled = true;
       ws?.close();
     };
-  }, [waiting, onAdmitted]);
+  }, [waiting, isGuest, onAdmitted]);
 
   return (
     <div className="flex-1 flex items-center justify-center p-6 bg-transparent">
@@ -264,7 +273,11 @@ function RoomRouteView({
       }
 
       const savedToken = sessionStorage.getItem(getRoomTokenKey(cleanCode));
-      if (savedToken) {
+      const savedIsGuest = sessionStorage.getItem(getGuestFlagKey(cleanCode)) === '1';
+      if (savedToken && savedIsGuest) {
+        sessionStorage.removeItem(getRoomTokenKey(cleanCode));
+        sessionStorage.removeItem(getGuestFlagKey(cleanCode));
+      } else if (savedToken) {
         try {
           const valid = await validateRoomSession(cleanCode, savedToken);
           if (!cancelled) {
@@ -470,6 +483,174 @@ function RoomRouteView({
   );
 }
 
+function GuestRoomRouteView() {
+  const { code = '' } = useParams();
+  const cleanCode = code.toUpperCase();
+
+  const [roomInfo, setRoomInfo] = useState<GuestRoomInfo | null>(null);
+  const [loadingInfo, setLoadingInfo] = useState(true);
+  const [infoError, setInfoError] = useState<string | null>(null);
+  const [session, setSession] = useState<ActiveRoomSession | null>(null);
+  const [waiting, setWaiting] = useState<WaitingState | null>(null);
+  const [joinedRoomCode, setJoinedRoomCode] = useState<string | null>(null);
+  const [leftRoomTitle, setLeftRoomTitle] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoadingInfo(true);
+    setInfoError(null);
+
+    const bootstrap = async () => {
+      const savedToken = sessionStorage.getItem(getRoomTokenKey(cleanCode));
+      const savedIsGuest = sessionStorage.getItem(getGuestFlagKey(cleanCode)) === '1';
+      if (savedToken && savedIsGuest) {
+        try {
+          const valid = await validateRoomSession(cleanCode, savedToken, true);
+          if (!cancelled) {
+            setSession({
+              token: savedToken,
+              participantId: valid.participantId,
+              room: valid.room,
+            });
+            setLoadingInfo(false);
+            return;
+          }
+        } catch {
+          sessionStorage.removeItem(getRoomTokenKey(cleanCode));
+          sessionStorage.removeItem(getGuestFlagKey(cleanCode));
+        }
+      }
+
+      try {
+        const info = await fetchGuestRoomInfo(cleanCode);
+        if (!cancelled) {
+          setRoomInfo(info);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setInfoError(err instanceof Error ? err.message : 'Meeting room not found.');
+        }
+      } finally {
+        if (!cancelled) setLoadingInfo(false);
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [cleanCode]);
+
+  const persistGuestSession = useCallback((next: ActiveRoomSession) => {
+    sessionStorage.setItem(getRoomTokenKey(next.room.code), next.token);
+    sessionStorage.setItem(getGuestFlagKey(next.room.code), '1');
+    setSession(next);
+    setLeftRoomTitle(null);
+  }, []);
+
+  const clearGuestSession = useCallback((roomCode: string) => {
+    sessionStorage.removeItem(getRoomTokenKey(roomCode));
+    sessionStorage.removeItem(getGuestFlagKey(roomCode));
+    setSession(null);
+    setJoinedRoomCode(null);
+  }, []);
+
+  const handleGuestJoined = useCallback(
+    (result: GuestJoinResult) => {
+      if (result.status === 'WAITING') {
+        setWaiting({
+          ticketToken: result.ticketToken,
+          roomTitle: result.roomMeta.title,
+          roomCode: result.roomMeta.code,
+          agenda: result.roomMeta.agenda,
+        });
+        return;
+      }
+      persistGuestSession({
+        token: result.token,
+        participantId: result.participantId,
+        room: result.room,
+      });
+    },
+    [persistGuestSession]
+  );
+
+  if (waiting) {
+    return (
+      <div className="min-h-screen flex flex-col">
+        <WaitingRoomScreen
+          waiting={waiting}
+          isGuest
+          onAdmitted={(admitted) => {
+            setWaiting(null);
+            persistGuestSession(admitted);
+          }}
+          onCancel={() => setWaiting(null)}
+        />
+      </div>
+    );
+  }
+
+  if (session && session.room.code.toUpperCase() === cleanCode) {
+    const guestName =
+      session.room.participants.find((p) => p.id === session.participantId)?.name || 'Guest';
+
+    if (joinedRoomCode !== cleanCode) {
+      return (
+        <div className="min-h-screen flex flex-col">
+          <PreJoinPage
+            room={session.room}
+            participantId={session.participantId}
+            roomToken={session.token}
+            userEmail=""
+            userName={guestName}
+            isGuest
+            onRoomUpdated={(updatedRoom) =>
+              setSession((prev) => (prev ? { ...prev, room: updatedRoom } : prev))
+            }
+            onDisplayNameUpdated={() => {}}
+            onJoinNow={() => setJoinedRoomCode(cleanCode)}
+            onCancel={() => clearGuestSession(cleanCode)}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className="h-screen flex flex-col min-w-0 min-h-0">
+        <ErrorBoundary
+          label="Meeting room"
+          onReset={() => setJoinedRoomCode(cleanCode)}
+        >
+          <MeetingRoom
+            token={session.token}
+            initialParticipantId={session.participantId}
+            initialRoom={session.room}
+            isGuest
+            onLeaveRoom={() => {
+              const title = session.room.title;
+              clearGuestSession(cleanCode);
+              setLeftRoomTitle(title);
+            }}
+          />
+        </ErrorBoundary>
+      </div>
+    );
+  }
+
+  return (
+    <GuestJoinPage
+      code={cleanCode}
+      roomInfo={roomInfo}
+      loadingInfo={loadingInfo}
+      infoError={infoError}
+      leftRoomTitle={leftRoomTitle}
+      onDismissLeft={() => setLeftRoomTitle(null)}
+      onJoined={handleGuestJoined}
+    />
+  );
+}
+
 function AuthenticatedShell({
   user,
   onSignOut,
@@ -500,6 +681,7 @@ function AuthenticatedShell({
 
   const handleSessionReady = useCallback((session: ActiveRoomSession) => {
     sessionStorage.setItem(getRoomTokenKey(session.room.code), session.token);
+    sessionStorage.removeItem(getGuestFlagKey(session.room.code));
     setActiveSession(session);
     setRecentMeeting(null);
     persistRecentLeftMeeting(null);
@@ -739,6 +921,10 @@ export default function App() {
     <BrowserRouter>
       {!user || passwordRecovery ? (
         <Routes>
+          <Route
+            path="/room/:code"
+            element={<GuestRoomRouteView />}
+          />
           <Route
             path="/login"
             element={

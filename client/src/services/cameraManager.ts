@@ -119,31 +119,68 @@ interface CameraPeerEntry {
 }
 
 export function describeCameraError(err: unknown): {
+  code: string;
   message: string;
   isPermissionDenied: boolean;
 } {
-  const e = err as { name?: string; message?: string } | null;
-  const name = e?.name || '';
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+  if (
+    typeof window !== 'undefined' &&
+    (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+  ) {
     return {
-      message: 'Camera permission was denied. Allow camera access in your browser settings.',
+      code: 'InsecureContext',
+      message: 'Camera access requires HTTPS or http://localhost in Chrome or Edge.',
+      isPermissionDenied: true,
+    };
+  }
+
+  const e = err as { name?: string; message?: string } | null;
+  const name = e?.name || 'UnknownError';
+  const rawMessage = e?.message || '';
+  const suffix = rawMessage ? ` (${name}: ${rawMessage})` : ` (${name})`;
+  const appOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'this app';
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+    return {
+      code: name,
+      message: `Camera permission was denied${suffix}. Click Allow in your browser address bar, check your device Privacy → Camera settings, or open ${appOrigin} in standalone Chrome/Edge if using an embedded preview.`,
       isPermissionDenied: true,
     };
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
     return {
-      message: 'No camera detected on this device.',
+      code: name,
+      message: `No camera was found on this device${suffix}. Connect a webcam or enable your camera in system settings, then retry.`,
       isPermissionDenied: false,
     };
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
     return {
-      message: 'Camera is currently in use by another app or tab.',
+      code: name,
+      message: `Camera is busy or blocked by another app${suffix}. Close other apps or browser tabs using the camera, then retry.`,
+      isPermissionDenied: false,
+    };
+  }
+  if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
+    return {
+      code: name,
+      message: `Selected camera configuration is unsupported${suffix}. Switched back to System default.`,
+      isPermissionDenied: false,
+    };
+  }
+  if (name === 'NotSupportedError') {
+    return {
+      code: name,
+      message: `Camera capture is not supported in this browser view${suffix}. Open ${appOrigin} in standalone Chrome or Edge to turn on your camera.`,
       isPermissionDenied: false,
     };
   }
   return {
-    message: e?.message || 'Unable to access camera.',
+    code: name,
+    message: `Unable to start camera${suffix}. Check your camera connection and retry.`,
     isPermissionDenied: false,
   };
 }
